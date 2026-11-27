@@ -13,27 +13,28 @@ from datetime import datetime, timedelta, timezone
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from firebase_admin import auth as fb_auth
 from pydantic import BaseModel
 
 from captcha_flow import process_answered
 from config import settings
-from quiet_hours import QUIET_MESSAGE, is_quiet_hours
-from emaktab import login, fetch_data, CaptchaRequired, LoginFailed
+from crypto import decrypt
+from emaktab import CaptchaRequired, LoginFailed, fetch_data, login
 from firebase_client import (
     BatchWriter,
+    check_login_exists,
     db,
-    save_credentials,
-    save_sync,
-    save_captcha_to_queue,
     mark_error,
     read_credentials,
-    check_login_exists,
+    save_captcha_to_queue,
+    save_credentials,
+    save_sync,
 )
-from crypto import decrypt
+from quiet_hours import is_quiet_hours
+from validators import clean_text, detect_gender, normalize_uz_phone
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger("api")
-
 
 
 @asynccontextmanager
@@ -53,15 +54,14 @@ if "*" in _origins:
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_origins or ["*"],
-    allow_credentials=False,  # cookie ishlatilmaydi
+    allow_credentials=False,
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type", "X-Admin-Token"],
+    allow_headers=["Content-Type", "X-Admin-Token", "Authorization"],
 )
 
 tasks = {}
 _task_ts = {}
 _TASK_TTL = 3600  # soniya
-# Bir vaqtning o'zida ko'pi bilan 2 ta Chrome (ro'yxatdan o'tish uchun)
 _register_slots = threading.BoundedSemaphore(2)
 
 
@@ -71,6 +71,32 @@ def require_admin(x_admin_token: str = Header(default="")):
         raise HTTPException(503, "API_ADMIN_TOKEN sozlanmagan")
     if not hmac.compare_digest(x_admin_token.encode(), expected.encode()):
         raise HTTPException(401, "Ruxsat yo'q")
+
+
+def require_firebase_admin(authorization: str = Header(default="")):
+    """Brauzerdagi admin sessiyasini Firebase ID Token orqali xavfsiz tekshirish."""
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Authorization Bearer token kerak")
+    token = authorization.split(" ", 1)[1].strip()
+    if not token:
+        raise HTTPException(401, "Token bo'sh")
+
+    client = db()
+    try:
+        decoded = fb_auth.verify_id_token(token)
+    except Exception as e:
+        log.warning("Firebase token tekshiruvi xato: %s", e)
+        raise HTTPException(401, "Sessiya muddati tugagan yoki token noto'g'ri")
+
+    uid = decoded.get("uid")
+    if not uid:
+        raise HTTPException(401, "UID topilmadi")
+
+    user_doc = client.collection("users").document(uid).get()
+    if not user_doc.exists or user_doc.to_dict().get("role") != "admin":
+        raise HTTPException(403, "Faqat administrator uchun ruxsat")
+
+    return {"uid": uid, "email": decoded.get("email", "")}
 
 
 def _purge_tasks():
@@ -87,13 +113,20 @@ def _run_register(task_id, req):
 
 
 class RegisterRequest(BaseModel):
+    firstName: str = ""
+    lastName: str = ""
     fullName: str = ""
+    gender: str = ""
     login: str
     password: str
     phone: str
     motherPhone: str
     fatherPhone: str = ""
     consent: bool = False
+
+
+class CredRevealRequest(BaseModel):
+    reason: str
 
 
 def set_status(task_id, step, message, progress, status="processing"):
@@ -108,46 +141,60 @@ def set_status(task_id, step, message, progress, status="processing"):
 
 
 # ============================================================
-# RO'YXATDAN O'TISH
+# RO'YXATDAN O'TISH (24/7 — tungi taqiqsiz)
 # ============================================================
-def do_register(task_id, req):
+def do_register(task_id, req: RegisterRequest):
     try:
-        # 1. DUPLICATE CHECK
         set_status(task_id, "check", "Login tekshirilmoqda...", 3)
+        clean_login = req.login.strip()
 
-        if check_login_exists(req.login):
+        if check_login_exists(clean_login):
             set_status(
-                task_id, "error",
+                task_id,
+                "error",
                 "Bu login allaqachon ro'yxatdan o'tgan. "
                 "Har bir o'quvchi faqat bir marta ro'yxatdan o'tishi mumkin.",
-                0, "error"
+                0,
+                "error",
             )
             return
 
-        # 2. LOGIN
         set_status(task_id, "login", "eMaktab'ga kirilmoqda...", 8)
 
         try:
-            lr = login(req.login, req.password)
+            lr = login(clean_login, req.password)
             cookies = lr.cookies
             log.info("[%s] Login muvaffaqiyatli", task_id[:8])
             set_status(task_id, "login", "eMaktab'ga kirildi", 18)
         except CaptchaRequired:
-            set_status(task_id, "error",
-                "CAPTCHA chiqdi. Iltimos, qayta urinib ko'ring.",
-                0, "error")
+            set_status(
+                task_id,
+                "error",
+                "CAPTCHA chiqdi. Iltimos, birozdan keyin qayta urinib ko'ring.",
+                0,
+                "error",
+            )
             return
         except LoginFailed:
-            set_status(task_id, "error",
-                "eMaktab login yoki parol xato", 0, "error")
+            set_status(
+                task_id,
+                "error",
+                "eMaktab login yoki parol xato",
+                0,
+                "error",
+            )
             return
         except Exception as e:
             log.error("[%s] Login xato: %s", task_id[:8], e)
-            set_status(task_id, "error",
-                "Login vaqtida xatolik. Keyinroq urinib ko'ring.", 0, "error")
+            set_status(
+                task_id,
+                "error",
+                "Login vaqtida xatolik. Keyinroq urinib ko'ring.",
+                0,
+                "error",
+            )
             return
 
-        # 3. MA'LUMOT OLISH
         def status_cb(msg, progress):
             set_status(task_id, "fetch", msg, progress)
 
@@ -155,8 +202,13 @@ def do_register(task_id, req):
             data = fetch_data(cookies, status_cb=status_cb)
         except Exception as e:
             log.error("[%s] Fetch xato: %s", task_id[:8], e)
-            set_status(task_id, "error",
-                "eMaktab'dan ma'lumot olib bo'lmadi. Keyinroq urinib ko'ring.", 0, "error")
+            set_status(
+                task_id,
+                "error",
+                "eMaktab'dan ma'lumot olib bo'lmadi. Keyinroq urinib ko'ring.",
+                0,
+                "error",
+            )
             return
 
         student = data.get("student", {})
@@ -165,25 +217,45 @@ def do_register(task_id, req):
         subjects = data.get("subjects", [])
         subjects_count = data.get("subjectsCount", 0)
 
-        log.info("[%s] Student: %s", task_id[:8],
-                 json.dumps(student, ensure_ascii=False))
-        log.info("[%s] Grades: %s ta, Fanlar: %s, Jadval: %s",
-                 task_id[:8], len(grades), subjects_count, len(schedule))
+        log.info(
+            "[%s] Student: %s",
+            task_id[:8],
+            json.dumps(student, ensure_ascii=False),
+        )
+        log.info(
+            "[%s] Grades: %s ta, Fanlar: %s, Jadval: %s",
+            task_id[:8],
+            len(grades),
+            subjects_count,
+            len(schedule),
+        )
 
         person_id = student.get("personId") or f"manual_{task_id[:8]}"
-        first_name = student.get("firstName") or ""
-        last_name = student.get("lastName") or ""
+        em_first = clean_text(student.get("firstName"))
+        em_last = clean_text(student.get("lastName"))
+
+        req_first = clean_text(req.firstName)
+        req_last = clean_text(req.lastName)
+
+        first_name = req_first or em_first
+        last_name = req_last or em_last
 
         if first_name and last_name:
             full_name = f"{first_name} {last_name}".strip()
-        elif first_name:
-            full_name = first_name
-        elif last_name:
-            full_name = last_name
+        elif req.fullName.strip():
+            full_name = clean_text(req.fullName)
+            parts = full_name.split(" ", 1)
+            first_name = first_name or parts[0]
+            last_name = last_name or (parts[1] if len(parts) > 1 else "")
         else:
-            full_name = req.fullName.strip() or "Noma'lum"
+            full_name = first_name or last_name or "Noma'lum"
 
-        # 4. SAQLASH
+        gender = (
+            req.gender
+            if req.gender in ("male", "female")
+            else detect_gender(last_name or em_last)
+        )
+
         set_status(task_id, "save", "Firestore'ga saqlanmoqda...", 92)
 
         try:
@@ -191,10 +263,13 @@ def do_register(task_id, req):
             client = db()
             now = datetime.now(timezone.utc)
 
-            save_credentials(student_id, req.login, req.password, cookies)
+            save_credentials(student_id, clean_login, req.password, cookies)
 
             client.collection("students").document(student_id).set({
+                "firstName": first_name,
+                "lastName": last_name,
                 "fullName": full_name,
+                "gender": gender,
                 "classId": settings.class_id,
                 "phone": req.phone,
                 "motherPhone": req.motherPhone,
@@ -203,8 +278,8 @@ def do_register(task_id, req):
                 "emaktab": {
                     "personId": person_id,
                     "userId": student.get("userId"),
-                    "firstName": first_name,
-                    "lastName": last_name,
+                    "firstName": em_first,
+                    "lastName": em_last,
                     "schoolId": student.get("schoolId"),
                     "groupId": student.get("groupId"),
                 },
@@ -216,7 +291,6 @@ def do_register(task_id, req):
                 "updatedAt": now,
             })
 
-            # BAHOLAR
             batch = BatchWriter(client)
             for g in grades:
                 emaktab_id = g.get("emaktabId")
@@ -235,7 +309,6 @@ def do_register(task_id, req):
                 )
             batch.flush()
 
-            # FANLAR
             if subjects:
                 batch2 = BatchWriter(client)
                 for s in subjects:
@@ -254,25 +327,22 @@ def do_register(task_id, req):
                         },
                     )
                 batch2.flush()
-                log.info("[%s] Fanlar saqlandi: %s ta",
-                         task_id[:8], len(subjects))
 
-            # JADVAL
             if schedule:
                 batch3 = BatchWriter(client)
                 for lesson in schedule:
-                    batch3.set(client.collection("schedule").document(), {
-                        "studentId": student_id,
-                        "classId": settings.class_id,
-                        **lesson,
-                        "source": "emaktab",
-                        "syncedAt": now,
-                    })
+                    batch3.set(
+                        client.collection("schedule").document(),
+                        {
+                            "studentId": student_id,
+                            "classId": settings.class_id,
+                            **lesson,
+                            "source": "emaktab",
+                            "syncedAt": now,
+                        },
+                    )
                 batch3.flush()
-                log.info("[%s] Jadval saqlandi: %s ta dars",
-                         task_id[:8], len(schedule))
 
-            # QUEUE
             client.collection("emaktab_queue").document(student_id).set({
                 "studentId": student_id,
                 "priority": 10,
@@ -283,7 +353,6 @@ def do_register(task_id, req):
                 "errorMessage": "",
             })
 
-            # LOG
             client.collection("emaktab_sync_log").add({
                 "studentId": student_id,
                 "status": "success",
@@ -293,25 +362,41 @@ def do_register(task_id, req):
                 "timestamp": now,
             })
 
-            log.info("[%s] SAQLANDI: %s (%s) - %s baho, %s fan, %s dars",
-                     task_id[:8], student_id, full_name,
-                     len(grades), subjects_count, len(schedule))
+            log.info(
+                "[%s] SAQLANDI: %s (%s) - %s baho, %s fan, %s dars",
+                task_id[:8],
+                student_id,
+                full_name,
+                len(grades),
+                subjects_count,
+                len(schedule),
+            )
 
         except Exception as e:
             log.error("[%s] Firestore xato: %s", task_id[:8], e)
-            set_status(task_id, "error",
-                "Saqlashda xatolik yuz berdi.", 0, "error")
+            set_status(
+                task_id,
+                "error",
+                "Saqlashda xatolik yuz berdi.",
+                0,
+                "error",
+            )
             return
 
-        set_status(task_id, "done",
+        set_status(
+            task_id,
+            "done",
             f"{full_name} muvaffaqiyatli qo'shildi! "
             f"({len(grades)} ta baho, {subjects_count} ta fan)",
-            100, "done")
+            100,
+            "done",
+        )
 
         tasks[task_id]["result"] = {
             "student_id": student_id,
             "student": {
                 "fullName": full_name,
+                "gender": gender,
                 "classId": settings.class_id,
                 "personId": person_id,
             },
@@ -320,7 +405,7 @@ def do_register(task_id, req):
             "scheduleCount": len(schedule),
         }
 
-    except Exception as e:
+    except Exception:
         log.exception("[%s] Kutilmagan xato", task_id[:8])
         set_status(task_id, "error", "Kutilmagan xatolik yuz berdi.", 0, "error")
 
@@ -329,12 +414,11 @@ def do_register(task_id, req):
 # AUTO-SYNC — har soatda
 # ============================================================
 def sync_all_students(force: bool = False):
-    # Tungi tanaffus (Toshkent 00:00-07:00): avtomatik kirish yo'q.
-    # force=True — admin /api/sync-now orqali qo'lda ishga tushirgan holat.
     if not force and is_quiet_hours():
         log.info(
             "AUTO-SYNC o'tkazib yuborildi — tungi tanaffus (%02d:00-%02d:00)",
-            settings.quiet_start_hour, settings.quiet_end_hour,
+            settings.quiet_start_hour,
+            settings.quiet_end_hour,
         )
         return
 
@@ -357,7 +441,7 @@ def sync_all_students(force: bool = False):
             try:
                 creds = read_credentials(sid)
                 if creds.get("status") == "captcha_required":
-                    continue  # admin captcha yechmaguncha qayta urinmaymiz
+                    continue
                 cookies = (
                     json.loads(decrypt(creds["cookiesEncrypted"]))
                     if creds.get("cookiesEncrypted")
@@ -369,27 +453,20 @@ def sync_all_students(force: bool = False):
                     result = fetch_data(cookies)
                 except LoginFailed:
                     log.info("[%s] Cookie tugagan, login...", sid[:12])
-                    lr = login(
-                        creds["login"],
-                        decrypt(creds["passwordEncrypted"]),
-                    )
+                    plain_pwd = decrypt(creds["passwordEncrypted"])
+                    lr = login(creds["login"], plain_pwd)
                     cookies = lr.cookies
                     method = "login"
                     result = fetch_data(cookies)
-                    save_credentials(
-                        sid,
-                        creds["login"],
-                        decrypt(creds["passwordEncrypted"]),
-                        cookies,
-                    )
+                    save_credentials(sid, creds["login"], plain_pwd, cookies)
 
                 new_count = save_sync(sid, result, method)
-
                 subjects = result.get("subjects", [])
 
                 log.info(
                     "[%s] OK: %s yangi baho, %s fan, %s dars",
-                    sid[:12], new_count,
+                    sid[:12],
+                    new_count,
                     len(subjects),
                     len(result.get("schedule", [])),
                 )
@@ -416,16 +493,8 @@ def sync_all_students(force: bool = False):
 
 
 def _process_captcha_answers():
-    """Admin panelda javob berilgan captchalarni qayta ishlash.
-
-    'main.py'dagi bilan bir xil bitta-o'quvchi sync mantig'ini qayta
-    ishlatish uchun shu yerda, funksiya ichida import qilinadi (aylanma
-    import bo'lmasligi uchun) — shunda faqat api_server.py'ni ishga
-    tushirish YETARLI: alohida 'main.py' xizmatini Railway'da qo'shimcha
-    joylashtirish shart emas.
-    """
     if is_quiet_hours():
-        return  # tungi tanaffus — javoblar ertalab 07:00 dan keyin qayta ishlanadi
+        return
     from main import sync_one
     process_answered(sync_one)
 
@@ -461,29 +530,49 @@ def root():
 
 @app.post("/api/register")
 def register_start(req: RegisterRequest):
-    log.info("=" * 60)
-    log.info("YANGI RO'YXATDAN O'TISH: %s", req.login)
-    log.info("Ism: %s", req.fullName)
-    log.info("Rozilik: %s", req.consent)
-    log.info("=" * 60)
+    clean_login = req.login.strip()
+    first_name = clean_text(req.firstName)
+    last_name = clean_text(req.lastName)
+    full_name = clean_text(req.fullName)
 
     if not req.consent:
-        raise HTTPException(400, "Foydalanish shartlariga rozilik bering")
+        raise HTTPException(400, "Foydalanish va oylik to'lov shartlariga rozilik bering")
 
-    if not req.login or not req.password:
+    if not clean_login or not req.password:
         raise HTTPException(400, "Login va parol majburiy")
 
-    if not req.fullName or not req.fullName.strip():
-        raise HTTPException(400, "Ism-familiya majburiy")
+    if not ((first_name and last_name) or full_name):
+        raise HTTPException(400, "Ism va familiya majburiy")
 
-    if not req.phone or not req.motherPhone:
-        raise HTTPException(400, "Telefon raqamlar majburiy")
+    phone = normalize_uz_phone(req.phone)
+    if not phone:
+        raise HTTPException(400, "O'quvchining telefon raqami noto'g'ri (+998 90 123 45 67)")
 
-    # Ro'yxatdan o'tish ham eMaktab'ga avtomatik kirishni talab qiladi,
-    # shuning uchun tungi tanaffusda to'xtatiladi (QUIET_BLOCK_REGISTER=false
-    # qilinsa, tunda ham ruxsat beriladi).
-    if settings.quiet_block_register and is_quiet_hours():
-        raise HTTPException(503, QUIET_MESSAGE)
+    mother_phone = normalize_uz_phone(req.motherPhone)
+    if not mother_phone:
+        raise HTTPException(400, "Onaning telefon raqami noto'g'ri")
+
+    if phone == mother_phone:
+        raise HTTPException(400, "O'quvchi va onaning telefon raqami bir xil bo'lishi mumkin emas")
+
+    father_phone = ""
+    if req.fatherPhone and req.fatherPhone.strip():
+        father_phone = normalize_uz_phone(req.fatherPhone)
+        if not father_phone:
+            raise HTTPException(400, "Otaning telefon raqami noto'g'ri formatda")
+
+    normalized_req = RegisterRequest(
+        firstName=first_name,
+        lastName=last_name,
+        fullName=full_name or f"{first_name} {last_name}".strip(),
+        gender=req.gender,
+        login=clean_login,
+        password=req.password,
+        phone=phone,
+        motherPhone=mother_phone,
+        fatherPhone=father_phone,
+        consent=req.consent,
+    )
 
     _purge_tasks()
     task_id = uuid.uuid4().hex
@@ -495,7 +584,7 @@ def register_start(req: RegisterRequest):
         "progress": 0,
     }
 
-    thread = threading.Thread(target=_run_register, args=(task_id, req))
+    thread = threading.Thread(target=_run_register, args=(task_id, normalized_req))
     thread.daemon = True
     thread.start()
 
@@ -509,7 +598,52 @@ def register_status(task_id: str):
     return tasks[task_id]
 
 
-# SYNC NOW — faqat POST va admin token bilan (X-Admin-Token)
+@app.post("/api/admin/student-creds/{student_id}")
+def reveal_student_creds(
+    student_id: str,
+    body: CredRevealRequest,
+    admin=Depends(require_firebase_admin),
+):
+    """
+    Admin panelda o'quvchining eMaktab login-parolini favqulodda ko'rish.
+    Har bir so'rov Firebase ID Token bilan tekshiriladi va audit-logga yoziladi.
+    """
+    reason = clean_text(body.reason)
+    if len(reason) < 5:
+        raise HTTPException(400, "Sabab kamida 5 ta belgidan iborat bo'lishi kerak")
+
+    try:
+        creds = read_credentials(student_id)
+    except KeyError:
+        raise HTTPException(404, "Bu o'quvchi uchun eMaktab ma'lumotlari topilmadi")
+
+    try:
+        password = decrypt(creds["passwordEncrypted"])
+    except Exception:
+        raise HTTPException(500, "Parolni deshifrlashda xatolik")
+
+    db().collection("admin_audit_log").add({
+        "action": "reveal_emaktab_creds",
+        "studentId": student_id,
+        "adminUid": admin["uid"],
+        "adminEmail": admin["email"],
+        "reason": reason,
+        "timestamp": datetime.now(timezone.utc),
+    })
+    log.warning(
+        "AUDIT: Admin %s (%s) o'quvchi %s parolini ko'rdi. Sabab: %s",
+        admin["email"],
+        admin["uid"],
+        student_id,
+        reason,
+    )
+
+    return {
+        "login": creds.get("login", ""),
+        "password": password,
+    }
+
+
 @app.post("/api/sync-now", dependencies=[Depends(require_admin)])
 def sync_now():
     thread = threading.Thread(target=sync_all_students, kwargs={"force": True})
@@ -526,9 +660,9 @@ def cleanup_orphans():
 
     deleted = 0
     w = BatchWriter(client)
-    for coll_name in ("grades", "schedule", "subjects"):
+    for coll_name in ("grades", "schedule", "subjects", "student_quests", "quiz_results"):
         for g in client.collection(coll_name).stream():
-            sid = g.to_dict().get("studentId")
+            sid = g.to_dict().get("studentId") or g.id
             if sid and sid not in student_ids:
                 w.delete(g.reference)
                 deleted += 1
@@ -546,4 +680,3 @@ if __name__ == "__main__":
         host=os.getenv("HOST", "0.0.0.0"),
         port=int(os.getenv("PORT", "8000")),
     )
-    uvicorn.run(app, host="0.0.0.0", port=8000)
