@@ -27,14 +27,8 @@ from config import settings
 from crypto import decrypt
 from emaktab import CaptchaRequired, LoginFailed, fetch_data, login
 from firebase_client import (
-    BatchWriter,
-    check_login_exists,
-    db,
-    mark_error,
-    read_credentials,
-    save_captcha_to_queue,
-    save_credentials,
-    save_sync,
+    BatchWriter, check_login_exists, db, mark_error, read_credentials,
+    save_captcha_to_queue, save_credentials, save_sync,
 )
 from quiet_hours import is_quiet_hours
 from quiz_bank import ALL_VIKTORINA_QUESTIONS, QUIZ_TOPICS, TOPICS_BY_ID
@@ -74,12 +68,7 @@ app.add_middleware(
     allow_origins=_origins or ["*"],
     allow_credentials=False,
     allow_methods=["GET", "POST"],
-    allow_headers=[
-        "Content-Type",
-        "X-Admin-Token",
-        "Authorization",
-        "X-Telegram-Init-Data",
-    ],
+    allow_headers=["Content-Type", "X-Admin-Token", "Authorization", "X-Telegram-Init-Data"],
 )
 
 tasks = {}
@@ -89,18 +78,13 @@ _register_slots = threading.BoundedSemaphore(2)
 _arena_lock = threading.Lock()
 
 
-def _send_tg_notify(tg_id: int | str | None, text: str, protect: bool = True):
+def _send_tg_notify(tg_id, text: str, protect: bool = True):
     if not tg_id or not settings.bot_token:
         return
     try:
         requests.post(
             f"https://api.telegram.org/bot{settings.bot_token}/sendMessage",
-            json={
-                "chat_id": int(tg_id),
-                "text": text,
-                "parse_mode": "HTML",
-                "protect_content": protect,
-            },
+            json={"chat_id": int(tg_id), "text": text, "parse_mode": "HTML", "protect_content": protect},
             timeout=6,
         )
     except Exception as e:
@@ -121,18 +105,61 @@ def require_firebase_admin(authorization: str = Header(default="")):
     token = authorization.split(" ", 1)[1].strip()
     if not token:
         raise HTTPException(401, "Token bo'sh")
-
     client = db()
     try:
         decoded = fb_auth.verify_id_token(token)
     except Exception:
         raise HTTPException(401, "Sessiya muddati tugagan yoki token noto'g'ri")
-
     uid = decoded.get("uid")
     user_doc = client.collection("users").document(uid).get()
     if not user_doc.exists or user_doc.to_dict().get("role") != "admin":
         raise HTTPException(403, "Faqat administrator uchun ruxsat")
     return {"uid": uid, "email": decoded.get("email", "")}
+
+
+# ✅ YANGI: Admin tekshirish (students kolleksiyasida bo'lmasa ishlatiladi)
+def _try_admin_as_student(tg_id: int, tg_user: dict):
+    """Agar tg_id admin bo'lsa, synthetic student dict qaytaradi. Aks holda None."""
+    client = db()
+
+    # 1) Env var: ADMIN_TELEGRAM_IDS=123,456
+    ids_env = getattr(settings, "admin_telegram_ids", "") or os.getenv("ADMIN_TELEGRAM_IDS", "") or ""
+    admin_ids = set()
+    for chunk in str(ids_env).split(","):
+        chunk = chunk.strip()
+        if chunk.isdigit():
+            admin_ids.add(int(chunk))
+    if tg_id in admin_ids:
+        first = tg_user.get("first_name") or "Admin"
+        last = tg_user.get("last_name") or ""
+        return {
+            "id": f"admin_{tg_id}",
+            "tgId": tg_id,
+            "fullName": f"{first} {last}".strip() or "Admin",
+            "firstName": first, "lastName": last,
+            "isAdmin": True,
+        }
+
+    # 2) Firestore users kolleksiyasida role="admin" va telegramId mos
+    for field in ("telegramId", "telegram_id", "tgId"):
+        try:
+            snap = list(client.collection("users").where(field, "==", tg_id).limit(1).stream())
+        except Exception:
+            snap = []
+        if snap:
+            u = snap[0].to_dict() or {}
+            if u.get("role") == "admin":
+                first = tg_user.get("first_name") or u.get("firstName") or "Admin"
+                last = tg_user.get("last_name") or u.get("lastName") or ""
+                return {
+                    "id": f"admin_{tg_id}",
+                    "tgId": tg_id,
+                    "fullName": u.get("fullName") or f"{first} {last}".strip() or "Admin",
+                    "firstName": first, "lastName": last,
+                    "isAdmin": True,
+                }
+
+    return None
 
 
 def require_telegram_student(x_telegram_init_data: str = Header(default="")):
@@ -155,12 +182,8 @@ def require_telegram_student(x_telegram_init_data: str = Header(default="")):
         raise HTTPException(401, "Telegram sessiyasi eskirgan, botdan qayta oching")
 
     data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
-    secret_key = hmac.new(
-        b"WebAppData", settings.bot_token.encode(), hashlib.sha256
-    ).digest()
-    computed_hash = hmac.new(
-        secret_key, data_check_string.encode(), hashlib.sha256
-    ).hexdigest()
+    secret_key = hmac.new(b"WebAppData", settings.bot_token.encode(), hashlib.sha256).digest()
+    computed_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
 
     if not hmac.compare_digest(computed_hash, received_hash):
         raise HTTPException(401, "Telegram imzosi noto'g'ri")
@@ -172,10 +195,12 @@ def require_telegram_student(x_telegram_init_data: str = Header(default="")):
         raise HTTPException(401, "Telegram foydalanuvchisi topilmadi")
 
     client = db()
-    snap = list(
-        client.collection("students").where("tgId", "==", tg_id).limit(1).stream()
-    )
+    snap = list(client.collection("students").where("tgId", "==", tg_id).limit(1).stream())
     if not snap:
+        # ✅ YANGI: admin tekshirish
+        admin_st = _try_admin_as_student(tg_id, tg_user)
+        if admin_st:
+            return admin_st
         raise HTTPException(
             403,
             "Siz botda ro'yxatdan o'tmagansiz. Botda /start bosib telefon raqamingizni yuboring.",
@@ -256,61 +281,42 @@ class ViktorinaViolationRequest(BaseModel):
 
 def set_status(task_id, step, message, progress, status="processing"):
     tasks[task_id] = {
-        "status": status,
-        "step": step,
-        "message": message,
-        "progress": progress,
+        "status": status, "step": step, "message": message, "progress": progress,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
 
 def _check_cooldown(sid: str, now: datetime):
+    # ✅ YANGI: adminlar uchun cooldown yo'q
+    if sid.startswith("admin_"):
+        return
     doc = db().collection("quiz_results").document(sid).get()
     if doc.exists:
         cooldown_ts = doc.to_dict().get("cooldownUntil")
         if cooldown_ts and cooldown_ts > now:
             sec = int((cooldown_ts - now).total_seconds())
             mins, rem_s = sec // 60, sec % 60
-            raise HTTPException(
-                429,
-                f"Qoidabuzarlik sababli vaqtincha bloklangan. {mins} daq {rem_s} soniyadan keyin urinib ko'ring.",
-            )
+            raise HTTPException(429, f"Qoidabuzarlik sababli vaqtincha bloklangan. {mins} daq {rem_s} soniyadan keyin urinib ko'ring.")
 
 
 def _record_violation(student: dict, ref_id: str, reason: str, kind: str):
     client = db()
     sid = student["id"]
     now = datetime.now(timezone.utc)
-
     if kind == "quiz_sessions":
         sref = client.collection("quiz_sessions").document(ref_id)
         snap = sref.get()
         if snap.exists and snap.to_dict().get("studentId") == sid:
-            sref.set({
-                "status": "violated",
-                "violationReason": clean_text(reason)[:300],
-                "endedAt": now,
-            }, merge=True)
-
+            sref.set({"status": "violated", "violationReason": clean_text(reason)[:300], "endedAt": now}, merge=True)
     cooldown_until = now + timedelta(minutes=VIOLATION_COOLDOWN_MIN)
-    client.collection("quiz_results").document(sid).set(
-        {"studentId": sid, "cooldownUntil": cooldown_until},
-        merge=True,
-    )
+    client.collection("quiz_results").document(sid).set({"studentId": sid, "cooldownUntil": cooldown_until}, merge=True)
     client.collection("quiz_violations").add({
-        "studentId": sid,
-        "fullName": student.get("fullName", ""),
-        "sessionId": ref_id,
-        "type": kind,
-        "reason": clean_text(reason)[:300],
-        "timestamp": now,
+        "studentId": sid, "fullName": student.get("fullName", ""),
+        "sessionId": ref_id, "type": kind, "reason": clean_text(reason)[:300], "timestamp": now,
     })
-
     _send_tg_notify(
         student.get("tgId"),
-        f"🚨 <b>Nazorat buzildi!</b>\n\n"
-        f"Sabab: {clean_text(reason)[:200]}\n"
-        f"Urinish bekor qilindi (0 ball). {VIOLATION_COOLDOWN_MIN} daqiqadan keyin qayta urinib ko'rishingiz mumkin.",
+        f"🚨 <b>Nazorat buzildi!</b>\n\nSabab: {clean_text(reason)[:200]}\nUrinish bekor qilindi (0 ball). {VIOLATION_COOLDOWN_MIN} daqiqadan keyin qayta urinib ko'rishingiz mumkin.",
         protect=True,
     )
 
@@ -325,21 +331,17 @@ def do_register(task_id, req: RegisterRequest):
         if check_login_exists(clean_login):
             set_status(task_id, "error", "Bu login allaqachon ro'yxatdan o'tgan.", 0, "error")
             return
-
         set_status(task_id, "login", "eMaktab'ga kirilmoqda...", 8)
         try:
             lr = login(clean_login, req.password)
             cookies = lr.cookies
             set_status(task_id, "login", "eMaktab'ga kirildi", 18)
         except CaptchaRequired:
-            set_status(task_id, "error", "CAPTCHA chiqdi. Birozdan keyin qayta urinib ko'ring.", 0, "error")
-            return
+            set_status(task_id, "error", "CAPTCHA chiqdi. Birozdan keyin qayta urinib ko'ring.", 0, "error"); return
         except LoginFailed:
-            set_status(task_id, "error", "eMaktab login yoki parol xato", 0, "error")
-            return
+            set_status(task_id, "error", "eMaktab login yoki parol xato", 0, "error"); return
         except Exception:
-            set_status(task_id, "error", "Login vaqtida xatolik.", 0, "error")
-            return
+            set_status(task_id, "error", "Login vaqtida xatolik.", 0, "error"); return
 
         def status_cb(msg, progress):
             set_status(task_id, "fetch", msg, progress)
@@ -347,8 +349,7 @@ def do_register(task_id, req: RegisterRequest):
         try:
             data = fetch_data(cookies, status_cb=status_cb)
         except Exception:
-            set_status(task_id, "error", "eMaktab'dan ma'lumot olib bo'lmadi.", 0, "error")
-            return
+            set_status(task_id, "error", "eMaktab'dan ma'lumot olib bo'lmadi.", 0, "error"); return
 
         student = data.get("student", {})
         grades = data.get("grades", [])
@@ -369,62 +370,39 @@ def do_register(task_id, req: RegisterRequest):
         client = db()
         now = datetime.now(timezone.utc)
         save_credentials(student_id, clean_login, req.password, cookies)
-
         client.collection("students").document(student_id).set({
-            "firstName": first_name,
-            "lastName": last_name,
-            "fullName": full_name,
-            "gender": gender,
-            "classId": settings.class_id,
-            "phone": req.phone,
-            "motherPhone": req.motherPhone,
-            "fatherPhone": req.fatherPhone,
+            "firstName": first_name, "lastName": last_name, "fullName": full_name, "gender": gender,
+            "classId": settings.class_id, "phone": req.phone, "motherPhone": req.motherPhone, "fatherPhone": req.fatherPhone,
             "status": "active",
             "emaktab": {
-                "personId": person_id,
-                "userId": student.get("userId"),
-                "firstName": em_first,
-                "lastName": em_last,
-                "schoolId": student.get("schoolId"),
-                "groupId": student.get("groupId"),
+                "personId": person_id, "userId": student.get("userId"),
+                "firstName": em_first, "lastName": em_last,
+                "schoolId": student.get("schoolId"), "groupId": student.get("groupId"),
             },
-            "gradesCount": len(grades),
-            "subjectsCount": subjects_count,
-            "scheduleCount": len(schedule),
-            "registeredAt": now,
-            "createdAt": now,
-            "updatedAt": now,
+            "gradesCount": len(grades), "subjectsCount": subjects_count, "scheduleCount": len(schedule),
+            "registeredAt": now, "createdAt": now, "updatedAt": now,
         })
-
         batch = BatchWriter(client)
         for g in grades:
             emaktab_id = g.get("emaktabId")
             if emaktab_id:
-                batch.set(
-                    client.collection("grades").document(f"{student_id}_{emaktab_id}"),
-                    {"studentId": student_id, **g, "source": "emaktab", "syncedAt": now, "createdAt": now},
-                )
+                batch.set(client.collection("grades").document(f"{student_id}_{emaktab_id}"),
+                          {"studentId": student_id, **g, "source": "emaktab", "syncedAt": now, "createdAt": now})
         batch.flush()
-
         if subjects:
             b2 = BatchWriter(client)
             for s in subjects:
                 if s.get("id"):
-                    b2.set(
-                        client.collection("subjects").document(f"{student_id}_{s['id']}"),
-                        {"studentId": student_id, "classId": settings.class_id, "subjectId": s["id"], "name": s["name"], "source": "emaktab", "syncedAt": now},
-                    )
+                    b2.set(client.collection("subjects").document(f"{student_id}_{s['id']}"),
+                           {"studentId": student_id, "classId": settings.class_id, "subjectId": s["id"],
+                            "name": s["name"], "source": "emaktab", "syncedAt": now})
             b2.flush()
-
         if schedule:
             b3 = BatchWriter(client)
             for lesson in schedule:
-                b3.set(
-                    client.collection("schedule").document(),
-                    {"studentId": student_id, "classId": settings.class_id, **lesson, "source": "emaktab", "syncedAt": now},
-                )
+                b3.set(client.collection("schedule").document(),
+                       {"studentId": student_id, "classId": settings.class_id, **lesson, "source": "emaktab", "syncedAt": now})
             b3.flush()
-
         client.collection("emaktab_queue").document(student_id).set({
             "studentId": student_id, "priority": 10, "nextAttempt": now, "attempts": 0, "errorMessage": "",
         })
@@ -515,7 +493,6 @@ def register_start(req: RegisterRequest):
         father_phone = normalize_uz_phone(req.fatherPhone)
         if not father_phone:
             raise HTTPException(400, "Otaning raqami noto'g'ri")
-
     nreq = RegisterRequest(
         firstName=first_name, lastName=last_name, fullName=full_name or f"{first_name} {last_name}".strip(),
         gender=req.gender, login=clean_login, password=req.password,
@@ -525,8 +502,7 @@ def register_start(req: RegisterRequest):
     tid = uuid.uuid4().hex
     _task_ts[tid] = time.time()
     tasks[tid] = {"status": "processing", "step": "start", "message": "Boshlanmoqda...", "progress": 0}
-    t = threading.Thread(target=_run_register, args=(tid, nreq), daemon=True)
-    t.start()
+    threading.Thread(target=_run_register, args=(tid, nreq), daemon=True).start()
     return {"task_id": tid}
 
 
@@ -558,7 +534,7 @@ def reveal_student_creds(student_id: str, body: CredRevealRequest, admin=Depends
 
 
 # ============================================================
-# SHAXSIY HIMOYALANGAN TESTLAR (20 savol · 30s · 10m cooldown)
+# SHAXSIY HIMOYALANGAN TESTLAR
 # ============================================================
 @app.get("/api/quiz/topics")
 def quiz_topics(student=Depends(require_telegram_student)):
@@ -581,12 +557,10 @@ def quiz_start(body: QuizStartRequest, student=Depends(require_telegram_student)
         raise HTTPException(404, "Fan topilmadi")
     now = datetime.now(timezone.utc)
     _check_cooldown(student["id"], now)
-
     raw_questions = topic["questions"]
     q_order = list(range(len(raw_questions)))
     random.shuffle(q_order)
     q_order = q_order[:QUIZ_QUESTIONS_COUNT]
-
     client_questions, answer_key = [], []
     for out_idx, orig_q_idx in enumerate(q_order):
         q_item = raw_questions[orig_q_idx]
@@ -594,7 +568,6 @@ def quiz_start(body: QuizStartRequest, student=Depends(require_telegram_student)
         random.shuffle(opt_indices)
         client_questions.append({"index": out_idx, "q": q_item["q"], "options": [q_item["options"][i] for i in opt_indices]})
         answer_key.append({"correct": opt_indices.index(q_item["correct"]), "explain": q_item["explain"]})
-
     session_id = uuid.uuid4().hex
     db().collection("quiz_sessions").document(session_id).set({
         "studentId": student["id"], "tgId": student.get("tgId"), "fullName": student.get("fullName", ""),
@@ -603,10 +576,8 @@ def quiz_start(body: QuizStartRequest, student=Depends(require_telegram_student)
         "maxSeconds": len(client_questions) * QUIZ_PER_QUESTION_SEC + 20,
     })
     return {
-        "session_id": session_id,
-        "topic_title": f"{topic['icon']} {topic['title']}",
-        "per_question_sec": QUIZ_PER_QUESTION_SEC,
-        "questions": client_questions,
+        "session_id": session_id, "topic_title": f"{topic['icon']} {topic['title']}",
+        "per_question_sec": QUIZ_PER_QUESTION_SEC, "questions": client_questions,
     }
 
 
@@ -628,12 +599,10 @@ def quiz_submit(body: QuizSubmitRequest, student=Depends(require_telegram_studen
     sdata = snap.to_dict()
     if sdata.get("studentId") != sid or sdata.get("status") != "active":
         raise HTTPException(400, "Sessiya yopilgan")
-
     started_at = sdata.get("startedAt")
     if started_at and (now - started_at).total_seconds() > float(sdata.get("maxSeconds") or 620):
         sref.set({"status": "expired", "endedAt": now}, merge=True)
         raise HTTPException(400, "Vaqt tugadi!")
-
     answer_key = sdata.get("answerKey") or []
     user_answers = body.answers or []
     correct_cnt, details = 0, []
@@ -642,12 +611,10 @@ def quiz_submit(body: QuizSubmitRequest, student=Depends(require_telegram_studen
         if is_ok:
             correct_cnt += 1
         details.append({"is_correct": is_ok, "explain": key["explain"]})
-
     total_q = max(len(answer_key), 1)
     percent = round(correct_cnt / total_q * 100)
     points = round(correct_cnt / total_q * float(sdata.get("maxPoints") or 20), 1)
     sref.set({"status": "submitted", "correct": correct_cnt, "percent": percent, "points": points, "endedAt": now}, merge=True)
-
     rref = client.collection("quiz_results").document(sid)
     rsnap = rref.get()
     existing = rsnap.to_dict() if rsnap.exists else {}
@@ -656,7 +623,6 @@ def quiz_submit(body: QuizSubmitRequest, student=Depends(require_telegram_studen
     if points >= float((best_map.get(tid) or {}).get("points") or 0):
         best_map[tid] = {"percent": percent, "points": points, "correct": correct_cnt, "total": total_q, "mode": "miniapp", "updatedAt": now.isoformat()}
     rref.set({"studentId": sid, "mode": "miniapp", "bestByTopic": best_map, "attemptsCount": int(existing.get("attemptsCount") or 0) + 1, "updatedAt": now}, merge=True)
-
     _send_tg_notify(
         student.get("tgId"),
         f"🔒 <b>{sdata.get('topicTitle')} — Natija</b>\n✅ To'g'ri: <b>{correct_cnt}/{total_q}</b> ({percent}%)\n💰 Ball: <b>+{points}</b>",
@@ -666,7 +632,7 @@ def quiz_submit(body: QuizSubmitRequest, student=Depends(require_telegram_studen
 
 
 # ============================================================
-# BLOOKET USLUBIDAGI VIKTORINA ARENA (5+ O'quvchi · 30s Lobby · 3 O'yin)
+# VIKTORINA ARENA
 # ============================================================
 def _build_viktorina_room(now: datetime) -> tuple[str, dict]:
     sampled = random.sample(ALL_VIKTORINA_QUESTIONS, min(QUIZ_QUESTIONS_COUNT, len(ALL_VIKTORINA_QUESTIONS)))
@@ -676,21 +642,12 @@ def _build_viktorina_room(now: datetime) -> tuple[str, dict]:
         random.shuffle(perm)
         questions.append({"index": idx, "subject": q["subject"], "q": q["q"], "options": [q["options"][i] for i in perm]})
         answer_key.append({"correct": perm.index(q["correct"]), "explain": q["explain"]})
-
     room_id = f"arena_{uuid.uuid4().hex[:10]}"
     room_data = {
-        "classId": settings.class_id,
-        "status": "lobby",
-        "mode": "",
-        "forceStart": False,
-        "createdAt": now,
-        "startsAt": now + timedelta(seconds=LOBBY_WAIT_SEC),
+        "classId": settings.class_id, "status": "lobby", "mode": "", "forceStart": False,
+        "createdAt": now, "startsAt": now + timedelta(seconds=LOBBY_WAIT_SEC),
         "expiresAt": now + timedelta(minutes=25),
-        "questions": questions,
-        "answerKey": answer_key,
-        "players": {},
-        "events": [],
-        "groupReported": False,
+        "questions": questions, "answerKey": answer_key, "players": {}, "events": [], "groupReported": False,
     }
     db().collection("viktorina_rooms").document(room_id).set(room_data)
     return room_id, room_data
@@ -703,7 +660,6 @@ def _get_or_create_active_room(room_id: str = "") -> tuple[str, dict]:
         doc = client.collection("viktorina_rooms").document(room_id).get()
         if doc.exists:
             return doc.id, doc.to_dict()
-
     active = list(
         client.collection("viktorina_rooms")
         .where("classId", "==", settings.class_id)
@@ -714,10 +670,8 @@ def _get_or_create_active_room(room_id: str = "") -> tuple[str, dict]:
     if active:
         d = active[0].to_dict()
         exp = d.get("expiresAt")
-        # Faqat "lobby" yoki "playing" — "finished" xona qaytarilmaydi
         if d.get("status") in ("lobby", "playing") and (not exp or exp > now):
             return active[0].id, d
-
     return _build_viktorina_room(now)
 
 
@@ -725,22 +679,21 @@ def _maybe_start_room(room_id: str, rdata: dict) -> dict:
     now = datetime.now(timezone.utc)
     if rdata.get("status") != "lobby":
         return rdata
-
     players = rdata.get("players") or {}
     force = bool(rdata.get("forceStart"))
     starts_at = rdata.get("startsAt")
 
+    # ✅ YANGI: agar barcha o'yinchilar admin bo'lsa — darhol boshlash
+    if players and all(p.get("isAdmin") for p in players.values()):
+        force = True
+
     if not force:
-        # Kam o'yinchi: taymer tugagan bo'lsa — qaytadan 30s ga reset
         if len(players) < MIN_VIKTORINA_PLAYERS:
             if not starts_at or now >= starts_at:
                 new_starts_at = now + timedelta(seconds=LOBBY_WAIT_SEC)
-                db().collection("viktorina_rooms").document(room_id).set(
-                    {"startsAt": new_starts_at}, merge=True
-                )
+                db().collection("viktorina_rooms").document(room_id).set({"startsAt": new_starts_at}, merge=True)
                 rdata["startsAt"] = new_starts_at
             return rdata
-        # Yetarli o'yinchi bor, lekin vaqt hali tugamagan
         if starts_at and now < starts_at:
             return rdata
 
@@ -751,7 +704,6 @@ def _maybe_start_room(room_id: str, rdata: dict) -> dict:
         chosen_mode = random.choice(top_modes)
     else:
         chosen_mode = "gold"
-
     upd = {"status": "playing", "mode": chosen_mode, "startedPlayingAt": now}
     db().collection("viktorina_rooms").document(room_id).set(upd, merge=True)
     rdata.update(upd)
@@ -761,13 +713,9 @@ def _maybe_start_room(room_id: str, rdata: dict) -> dict:
 def _arena_leaderboard(players: dict) -> list:
     rows = [
         {
-            "id": sid,
-            "name": p.get("name", "—"),
-            "avatar": p.get("avatar", "🐺"),
-            "score": int(p.get("score") or 0),
-            "correctCount": int(p.get("correctCount") or 0),
-            "qIndex": int(p.get("qIndex") or 0),
-            "finished": bool(p.get("finished")),
+            "id": sid, "name": p.get("name", "—"), "avatar": p.get("avatar", "🐺"),
+            "score": int(p.get("score") or 0), "correctCount": int(p.get("correctCount") or 0),
+            "qIndex": int(p.get("qIndex") or 0), "finished": bool(p.get("finished")),
         }
         for sid, p in (players or {}).items()
         if not p.get("violated")
@@ -780,25 +728,21 @@ def _maybe_send_group_podium(room_id: str, rdata: dict):
     if rdata.get("groupReported"):
         return
     players = rdata.get("players") or {}
-    active_players = [p for p in players.values() if not p.get("violated")]
+    # ✅ YANGI: adminlar "barcha tugatdi" tekshiruvidan chiqarib tashlanadi
+    active_players = [
+        p for p in players.values()
+        if not p.get("violated") and not p.get("isAdmin")
+    ]
     if not active_players or not all(p.get("finished") for p in active_players):
         return
-
     sdoc = db().collection("settings").document("general").get()
     gid = (sdoc.to_dict() if sdoc.exists else {}).get("classGroupId")
-
-    # Xonani "finished" deb belgilash — keyingi join yangi xona yaratadi
     db().collection("viktorina_rooms").document(room_id).set(
-        {
-            "groupReported": True,
-            "status": "finished",
-            "finishedAt": datetime.now(timezone.utc),
-        },
+        {"groupReported": True, "status": "finished", "finishedAt": datetime.now(timezone.utc)},
         merge=True,
     )
     if not gid:
         return
-
     lb = _arena_leaderboard(players)
     medals = ["🥇", "🥈", "🥉"]
     lines = [
@@ -815,50 +759,38 @@ def _maybe_send_group_podium(room_id: str, rdata: dict):
 def viktorina_join(body: ViktorinaLobbyRequest, student=Depends(require_telegram_student)):
     now = datetime.now(timezone.utc)
     _check_cooldown(student["id"], now)
-
     with _arena_lock:
         room_id, rdata = _get_or_create_active_room(body.room_id)
         sid = student["id"]
         players = dict(rdata.get("players") or {})
         existing = players.get(sid)
-
         avatar = body.avatar if body.avatar in AVATARS else (existing or {}).get("avatar") or "🐺"
         vote = body.vote if body.vote in GAME_MODES else (existing or {}).get("vote") or "gold"
-
         if existing:
             existing["avatar"] = avatar
+            # ✅ YANGI: isAdmin ni yangilash
+            existing["isAdmin"] = bool(student.get("isAdmin"))
             if rdata.get("status") == "lobby":
                 existing["vote"] = vote
             players[sid] = existing
         else:
             players[sid] = {
                 "name": student.get("fullName", "O'quvchi"),
-                "avatar": avatar,
-                "vote": vote,
-                "score": 0,
-                "streak": 0,
-                "qIndex": 0,
-                "correctCount": 0,
-                "finished": False,
-                "violated": False,
-                "pendingAction": None,
+                "avatar": avatar, "vote": vote, "score": 0, "streak": 0, "qIndex": 0,
+                "correctCount": 0, "finished": False, "violated": False, "pendingAction": None,
+                "isAdmin": bool(student.get("isAdmin")),  # ✅ YANGI
             }
-
         rdata["players"] = players
         db().collection("viktorina_rooms").document(room_id).set({"players": players}, merge=True)
         rdata = _maybe_start_room(room_id, rdata)
-
     return {"room_id": room_id, "status": rdata["status"]}
 
 
 @app.post("/api/viktorina/restart")
 def viktorina_restart(body: ViktorinaLobbyRequest, student=Depends(require_telegram_student)):
-    """Joriy xonani majburan 'finished' qiladi va yangi lobby yaratadi."""
     now = datetime.now(timezone.utc)
     _check_cooldown(student["id"], now)
-
     with _arena_lock:
-        # 1) Joriy xonani majburan yakunlaymiz
         if body.room_id:
             try:
                 ref = db().collection("viktorina_rooms").document(body.room_id)
@@ -867,40 +799,28 @@ def viktorina_restart(body: ViktorinaLobbyRequest, student=Depends(require_teleg
                     ref.set({"status": "finished", "finishedAt": now}, merge=True)
             except Exception:
                 pass
-
-        # 2) Yangi faol xonani olamiz / yaratamiz
         room_id, rdata = _get_or_create_active_room("")
-
-        # 3) Foydalanuvchini xonaga qo'shamiz
         sid = student["id"]
         players = dict(rdata.get("players") or {})
         existing = players.get(sid)
         avatar = body.avatar if body.avatar in AVATARS else (existing or {}).get("avatar") or "🐺"
         vote = body.vote if body.vote in GAME_MODES else (existing or {}).get("vote") or "gold"
-
         if existing:
             existing["avatar"] = avatar
+            existing["isAdmin"] = bool(student.get("isAdmin"))
             if rdata.get("status") == "lobby":
                 existing["vote"] = vote
             players[sid] = existing
         else:
             players[sid] = {
                 "name": student.get("fullName", "O'quvchi"),
-                "avatar": avatar,
-                "vote": vote,
-                "score": 0,
-                "streak": 0,
-                "qIndex": 0,
-                "correctCount": 0,
-                "finished": False,
-                "violated": False,
-                "pendingAction": None,
+                "avatar": avatar, "vote": vote, "score": 0, "streak": 0, "qIndex": 0,
+                "correctCount": 0, "finished": False, "violated": False, "pendingAction": None,
+                "isAdmin": bool(student.get("isAdmin")),
             }
-
         rdata["players"] = players
         db().collection("viktorina_rooms").document(room_id).set({"players": players}, merge=True)
         rdata = _maybe_start_room(room_id, rdata)
-
     return {"room_id": room_id, "status": rdata.get("status", "lobby")}
 
 
@@ -910,38 +830,24 @@ def viktorina_state(room_id: str = "", student=Depends(require_telegram_student)
     with _arena_lock:
         room_id, rdata = _get_or_create_active_room(room_id)
         rdata = _maybe_start_room(room_id, rdata)
-
     sid = student["id"]
     players = rdata.get("players") or {}
     me = players.get(sid)
     starts_at = rdata.get("startsAt")
     wait_left = max(0, int((starts_at - now).total_seconds())) if starts_at else 0
-
     votes_count = Counter(p.get("vote") for p in players.values() if p.get("vote") in GAME_MODES)
-    lobby_players = [
-        {"id": k, "name": v.get("name"), "avatar": v.get("avatar"), "vote": v.get("vote")}
-        for k, v in players.items()
-    ]
-
+    lobby_players = [{"id": k, "name": v.get("name"), "avatar": v.get("avatar"), "vote": v.get("vote")} for k, v in players.items()]
     q_idx = int((me or {}).get("qIndex") or 0)
     questions = rdata.get("questions") or []
     current_q = questions[q_idx] if (rdata.get("status") == "playing" and me and not me.get("finished") and q_idx < len(questions)) else None
-
     return {
-        "room_id": room_id,
-        "status": rdata.get("status"),
-        "mode": rdata.get("mode"),
+        "room_id": room_id, "status": rdata.get("status"), "mode": rdata.get("mode"),
         "mode_label": MODE_LABELS.get(rdata.get("mode"), ""),
-        "min_players": MIN_VIKTORINA_PLAYERS,
-        "wait_seconds_left": wait_left,
-        "per_question_sec": QUIZ_PER_QUESTION_SEC,
-        "total_questions": len(questions),
+        "min_players": MIN_VIKTORINA_PLAYERS, "wait_seconds_left": wait_left,
+        "per_question_sec": QUIZ_PER_QUESTION_SEC, "total_questions": len(questions),
         "votes": {"gold": votes_count.get("gold", 0), "hack": votes_count.get("hack", 0), "blizzard": votes_count.get("blizzard", 0)},
-        "lobby_players": lobby_players,
-        "leaderboard": _arena_leaderboard(players),
-        "events": (rdata.get("events") or [])[-6:],
-        "me": me,
-        "question": current_q,
+        "lobby_players": lobby_players, "leaderboard": _arena_leaderboard(players),
+        "events": (rdata.get("events") or [])[-6:], "me": me, "question": current_q,
     }
 
 
@@ -950,7 +856,6 @@ def viktorina_answer(body: ViktorinaAnswerRequest, student=Depends(require_teleg
     now = datetime.now(timezone.utc)
     sid = student["id"]
     _check_cooldown(sid, now)
-
     with _arena_lock:
         ref = db().collection("viktorina_rooms").document(body.room_id)
         snap = ref.get()
@@ -959,29 +864,24 @@ def viktorina_answer(body: ViktorinaAnswerRequest, student=Depends(require_teleg
         rdata = _maybe_start_room(body.room_id, snap.to_dict())
         if rdata.get("status") != "playing":
             raise HTTPException(400, "Viktorina hali boshlanmagan")
-
         players = dict(rdata.get("players") or {})
         me = players.get(sid)
         if not me or me.get("violated") or me.get("finished"):
             raise HTTPException(400, "Sizning o'yiningiz yakunlangan")
         if body.q_index != int(me.get("qIndex") or 0):
             raise HTTPException(400, "Savol tartibi mos emas")
-
         key = (rdata.get("answerKey") or [])[body.q_index]
         is_ok = body.chosen == key["correct"]
         events = list(rdata.get("events") or [])
         mode = rdata.get("mode") or "gold"
-
         me["qIndex"] = body.q_index + 1
         finished_now = me["qIndex"] >= len(rdata.get("questions") or [])
         me["finished"] = finished_now
-
         gained, action_required, targets = 0, None, []
         if is_ok:
             me["streak"] = int(me.get("streak") or 0) + 1
             me["correctCount"] = int(me.get("correctCount") or 0) + 1
             speed_bonus = max(0, round((QUIZ_PER_QUESTION_SEC - min(max(body.elapsed_sec, 0), QUIZ_PER_QUESTION_SEC)) * 2))
-
             if mode == "blizzard":
                 mult = 1.0 + min(me["streak"] - 1, 5) * 0.25
                 gained = round((100 + speed_bonus) * mult)
@@ -1007,26 +907,20 @@ def viktorina_answer(body: ViktorinaAnswerRequest, student=Depends(require_teleg
                 action_required = "hack"
         else:
             me["streak"] = 0
-
         players[sid] = me
         ref.set({"players": players, "events": events[-15:]}, merge=True)
-
         if finished_now and not action_required:
-            db().collection("students").document(sid).set(
-                {"groupQuizCorrect": firestore.Increment(int(me["correctCount"]))},
-                merge=True,
-            )
+            # ✅ YANGI: admin uchun statistika yozilmaydi
+            if not student.get("isAdmin"):
+                db().collection("students").document(sid).set(
+                    {"groupQuizCorrect": firestore.Increment(int(me["correctCount"]))},
+                    merge=True,
+                )
             _maybe_send_group_podium(body.room_id, {**rdata, "players": players})
-
     return {
-        "is_correct": is_ok,
-        "explain": key["explain"],
-        "gained": gained,
-        "score": me["score"],
-        "streak": me["streak"],
-        "action_required": action_required,
-        "targets": targets,
-        "finished": me["finished"],
+        "is_correct": is_ok, "explain": key["explain"], "gained": gained,
+        "score": me["score"], "streak": me["streak"],
+        "action_required": action_required, "targets": targets, "finished": me["finished"],
     }
 
 
@@ -1043,22 +937,17 @@ def viktorina_action(body: ViktorinaActionRequest, student=Depends(require_teleg
         me = players.get(sid)
         if not me or me.get("pendingAction") != body.action_type:
             raise HTTPException(400, "Faol amal yo'q")
-
         events = list(rdata.get("events") or [])
         cur_score = int(me.get("score") or 0)
         message = ""
-
         if body.action_type == "chest":
             picked = random.choice(["gold_150", "gold_300", "double", "steal", "bomb"])
             if picked == "gold_150":
-                me["score"] = cur_score + 150
-                message = "🪙 Sandiqdan +150 Oltin chiqdi!"
+                me["score"] = cur_score + 150; message = "🪙 Sandiqdan +150 Oltin chiqdi!"
             elif picked == "gold_300":
-                me["score"] = cur_score + 300
-                message = "💎 Jackpot! Sandiqdan +300 Oltin chiqdi!"
+                me["score"] = cur_score + 300; message = "💎 Jackpot! Sandiqdan +300 Oltin chiqdi!"
             elif picked == "double":
-                bonus = max(100, round(cur_score * 0.5))
-                me["score"] = cur_score + bonus
+                bonus = max(100, round(cur_score * 0.5)); me["score"] = cur_score + bonus
                 message = f"⚡ Xazina kuchaydi! +{bonus} ball!"
             elif picked == "steal":
                 others = [(pid, p) for pid, p in players.items() if pid != sid and int(p.get("score") or 0) > 20]
@@ -1071,11 +960,9 @@ def viktorina_action(body: ViktorinaActionRequest, student=Depends(require_teleg
                     message = f"🏴‍☠️ {tp['name']}dan {stolen} oltin o'g'irladingiz!"
                     events.append(f"🪙 {me['avatar']} {me['name']} -> {tp['name']}dan {stolen} oltin oldi!")
                 else:
-                    me["score"] = cur_score + 120
-                    message = "🪙 +120 Oltin topdingiz!"
+                    me["score"] = cur_score + 120; message = "🪙 +120 Oltin topdingiz!"
             else:
-                lost = round(cur_score * 0.15)
-                me["score"] = max(0, cur_score - lost)
+                lost = round(cur_score * 0.15); me["score"] = max(0, cur_score - lost)
                 message = f"💣 Kichik tuzoq! -{lost} oltin yo'qotdingiz."
         elif body.action_type == "hack":
             if body.choice != "safe" and body.choice in players and body.choice != sid:
@@ -1088,20 +975,18 @@ def viktorina_action(body: ViktorinaActionRequest, student=Depends(require_teleg
                 message = f"💻 {tp['name']} tizimidan {stolen} ball hack qilindi!"
                 events.append(f"💻 {me['avatar']} {me['name']} {tp['name']}dan {stolen} ball hack qildi!")
             else:
-                me["score"] = cur_score + 80
-                message = "🛡️ Xavfsiz server! +80 ball qo'shildi."
-
+                me["score"] = cur_score + 80; message = "🛡️ Xavfsiz server! +80 ball qo'shildi."
         me["pendingAction"] = None
         players[sid] = me
         ref.set({"players": players, "events": events[-15:]}, merge=True)
-
         if me.get("finished"):
-            db().collection("students").document(sid).set(
-                {"groupQuizCorrect": firestore.Increment(int(me.get("correctCount") or 0))},
-                merge=True,
-            )
+            # ✅ YANGI: admin uchun statistika yozilmaydi
+            if not student.get("isAdmin"):
+                db().collection("students").document(sid).set(
+                    {"groupQuizCorrect": firestore.Increment(int(me.get("correctCount") or 0))},
+                    merge=True,
+                )
             _maybe_send_group_podium(body.room_id, {**rdata, "players": players})
-
     return {"message": message, "score": me["score"], "finished": me.get("finished")}
 
 
@@ -1131,9 +1016,7 @@ def viktorina_force_start():
         if rdata.get("status") == "lobby":
             rdata["startsAt"] = now
             rdata["forceStart"] = True
-            db().collection("viktorina_rooms").document(room_id).set(
-                {"startsAt": now, "forceStart": True}, merge=True
-            )
+            db().collection("viktorina_rooms").document(room_id).set({"startsAt": now, "forceStart": True}, merge=True)
             rdata = _maybe_start_room(room_id, rdata)
     return {"room_id": room_id, "status": rdata["status"], "mode": rdata.get("mode")}
 
@@ -1153,13 +1036,11 @@ def cleanup_orphans():
         for g in client.collection(coll).stream():
             sid = g.to_dict().get("studentId") or g.id
             if sid and sid not in student_ids:
-                w.delete(g.reference)
-                deleted += 1
+                w.delete(g.reference); deleted += 1
     w.flush()
     return {"deleted": deleted}
 
 
 if __name__ == "__main__":
     import uvicorn
-
     uvicorn.run(app, host=os.getenv("HOST", "0.0.0.0"), port=int(os.getenv("PORT", "8000")))
