@@ -714,6 +714,7 @@ def _get_or_create_active_room(room_id: str = "") -> tuple[str, dict]:
     if active:
         d = active[0].to_dict()
         exp = d.get("expiresAt")
+        # "finished" xona ham qaytarilmaydi — faqat "lobby" yoki "playing"
         if d.get("status") in ("lobby", "playing") and (not exp or exp > now):
             return active[0].id, d
 
@@ -785,7 +786,16 @@ def _maybe_send_group_podium(room_id: str, rdata: dict):
 
     sdoc = db().collection("settings").document("general").get()
     gid = (sdoc.to_dict() if sdoc.exists else {}).get("classGroupId")
-    db().collection("viktorina_rooms").document(room_id).set({"groupReported": True}, merge=True)
+
+    # ✅ TUZATILDI: xonani "finished" deb belgilash — keyingi join yangi xona yaratadi
+    db().collection("viktorina_rooms").document(room_id).set(
+        {
+            "groupReported": True,
+            "status": "finished",
+            "finishedAt": datetime.now(timezone.utc),
+        },
+        merge=True,
+    )
     if not gid:
         return
 
