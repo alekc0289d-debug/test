@@ -730,8 +730,16 @@ def _maybe_start_room(room_id: str, rdata: dict) -> dict:
     starts_at = rdata.get("startsAt")
 
     if not force:
+        # Kam o'yinchi: taymer tugagan bo'lsa — qaytadan 30s ga reset
         if len(players) < MIN_VIKTORINA_PLAYERS:
+            if not starts_at or now >= starts_at:
+                new_starts_at = now + timedelta(seconds=LOBBY_WAIT_SEC)
+                db().collection("viktorina_rooms").document(room_id).set(
+                    {"startsAt": new_starts_at}, merge=True
+                )
+                rdata["startsAt"] = new_starts_at
             return rdata
+        # Yetarli o'yinchi bor, lekin vaqt hali tugamagan
         if starts_at and now < starts_at:
             return rdata
 
