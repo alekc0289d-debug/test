@@ -714,7 +714,7 @@ def _get_or_create_active_room(room_id: str = "") -> tuple[str, dict]:
     if active:
         d = active[0].to_dict()
         exp = d.get("expiresAt")
-        # "finished" xona ham qaytarilmaydi — faqat "lobby" yoki "playing"
+        # Faqat "lobby" yoki "playing" — "finished" xona qaytarilmaydi
         if d.get("status") in ("lobby", "playing") and (not exp or exp > now):
             return active[0].id, d
 
@@ -787,7 +787,7 @@ def _maybe_send_group_podium(room_id: str, rdata: dict):
     sdoc = db().collection("settings").document("general").get()
     gid = (sdoc.to_dict() if sdoc.exists else {}).get("classGroupId")
 
-    # ✅ TUZATILDI: xonani "finished" deb belgilash — keyingi join yangi xona yaratadi
+    # Xonani "finished" deb belgilash — keyingi join yangi xona yaratadi
     db().collection("viktorina_rooms").document(room_id).set(
         {
             "groupReported": True,
@@ -849,6 +849,59 @@ def viktorina_join(body: ViktorinaLobbyRequest, student=Depends(require_telegram
         rdata = _maybe_start_room(room_id, rdata)
 
     return {"room_id": room_id, "status": rdata["status"]}
+
+
+@app.post("/api/viktorina/restart")
+def viktorina_restart(body: ViktorinaLobbyRequest, student=Depends(require_telegram_student)):
+    """Joriy xonani majburan 'finished' qiladi va yangi lobby yaratadi."""
+    now = datetime.now(timezone.utc)
+    _check_cooldown(student["id"], now)
+
+    with _arena_lock:
+        # 1) Joriy xonani majburan yakunlaymiz
+        if body.room_id:
+            try:
+                ref = db().collection("viktorina_rooms").document(body.room_id)
+                snap = ref.get()
+                if snap.exists:
+                    ref.set({"status": "finished", "finishedAt": now}, merge=True)
+            except Exception:
+                pass
+
+        # 2) Yangi faol xonani olamiz / yaratamiz
+        room_id, rdata = _get_or_create_active_room("")
+
+        # 3) Foydalanuvchini xonaga qo'shamiz
+        sid = student["id"]
+        players = dict(rdata.get("players") or {})
+        existing = players.get(sid)
+        avatar = body.avatar if body.avatar in AVATARS else (existing or {}).get("avatar") or "🐺"
+        vote = body.vote if body.vote in GAME_MODES else (existing or {}).get("vote") or "gold"
+
+        if existing:
+            existing["avatar"] = avatar
+            if rdata.get("status") == "lobby":
+                existing["vote"] = vote
+            players[sid] = existing
+        else:
+            players[sid] = {
+                "name": student.get("fullName", "O'quvchi"),
+                "avatar": avatar,
+                "vote": vote,
+                "score": 0,
+                "streak": 0,
+                "qIndex": 0,
+                "correctCount": 0,
+                "finished": False,
+                "violated": False,
+                "pendingAction": None,
+            }
+
+        rdata["players"] = players
+        db().collection("viktorina_rooms").document(room_id).set({"players": players}, merge=True)
+        rdata = _maybe_start_room(room_id, rdata)
+
+    return {"room_id": room_id, "status": rdata.get("status", "lobby")}
 
 
 @app.get("/api/viktorina/state")
