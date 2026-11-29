@@ -47,6 +47,7 @@ QUIZ_PER_QUESTION_SEC = 30
 QUIZ_QUESTIONS_COUNT = 20
 VIOLATION_COOLDOWN_MIN = 10
 LOBBY_WAIT_SEC = 30
+MIN_VIKTORINA_PLAYERS = 5
 
 AVATARS = {"🐺", "🦊", "🐧", "🦉", "🐻‍❄️", "🦌", "🐉", "🤖"}
 GAME_MODES = {"gold", "hack", "blizzard"}
@@ -665,7 +666,7 @@ def quiz_submit(body: QuizSubmitRequest, student=Depends(require_telegram_studen
 
 
 # ============================================================
-# BLOOKET USLUBIDAGI VIKTORINA ARENA (30s Lobby + 3 O'yin + Podium)
+# BLOOKET USLUBIDAGI VIKTORINA ARENA (5+ O'quvchi · 30s Lobby · 3 O'yin)
 # ============================================================
 def _build_viktorina_room(now: datetime) -> tuple[str, dict]:
     sampled = random.sample(ALL_VIKTORINA_QUESTIONS, min(QUIZ_QUESTIONS_COUNT, len(ALL_VIKTORINA_QUESTIONS)))
@@ -681,6 +682,7 @@ def _build_viktorina_room(now: datetime) -> tuple[str, dict]:
         "classId": settings.class_id,
         "status": "lobby",
         "mode": "",
+        "forceStart": False,
         "createdAt": now,
         "startsAt": now + timedelta(seconds=LOBBY_WAIT_SEC),
         "expiresAt": now + timedelta(minutes=25),
@@ -722,11 +724,17 @@ def _maybe_start_room(room_id: str, rdata: dict) -> dict:
     now = datetime.now(timezone.utc)
     if rdata.get("status") != "lobby":
         return rdata
-    starts_at = rdata.get("startsAt")
-    if starts_at and now < starts_at:
-        return rdata
 
     players = rdata.get("players") or {}
+    force = bool(rdata.get("forceStart"))
+    starts_at = rdata.get("startsAt")
+
+    if not force:
+        if len(players) < MIN_VIKTORINA_PLAYERS:
+            return rdata
+        if starts_at and now < starts_at:
+            return rdata
+
     votes = Counter(p.get("vote") for p in players.values() if p.get("vote") in GAME_MODES)
     if votes:
         top_cnt = votes.most_common(1)[0][1]
@@ -776,7 +784,7 @@ def _maybe_send_group_podium(room_id: str, rdata: dict):
     lb = _arena_leaderboard(players)
     medals = ["🥇", "🥈", "🥉"]
     lines = [
-        f"🏆 <b>Viktorina Arena yakunlandi!</b>",
+        "🏆 <b>Viktorina Arena yakunlandi!</b>",
         f"🎮 Rejim: <b>{MODE_LABELS.get(rdata.get('mode'), 'Arena')}</b>\n",
     ]
     for i, r in enumerate(lb[:10]):
@@ -792,7 +800,6 @@ def viktorina_join(body: ViktorinaLobbyRequest, student=Depends(require_telegram
 
     with _arena_lock:
         room_id, rdata = _get_or_create_active_room(body.room_id)
-        rdata = _maybe_start_room(room_id, rdata)
         sid = student["id"]
         players = dict(rdata.get("players") or {})
         existing = players.get(sid)
@@ -819,7 +826,9 @@ def viktorina_join(body: ViktorinaLobbyRequest, student=Depends(require_telegram
                 "pendingAction": None,
             }
 
+        rdata["players"] = players
         db().collection("viktorina_rooms").document(room_id).set({"players": players}, merge=True)
+        rdata = _maybe_start_room(room_id, rdata)
 
     return {"room_id": room_id, "status": rdata["status"]}
 
@@ -852,6 +861,7 @@ def viktorina_state(room_id: str = "", student=Depends(require_telegram_student)
         "status": rdata.get("status"),
         "mode": rdata.get("mode"),
         "mode_label": MODE_LABELS.get(rdata.get("mode"), ""),
+        "min_players": MIN_VIKTORINA_PLAYERS,
         "wait_seconds_left": wait_left,
         "per_question_sec": QUIZ_PER_QUESTION_SEC,
         "total_questions": len(questions),
@@ -895,10 +905,7 @@ def viktorina_answer(body: ViktorinaAnswerRequest, student=Depends(require_teleg
         finished_now = me["qIndex"] >= len(rdata.get("questions") or [])
         me["finished"] = finished_now
 
-        gained = 0
-        action_required = None
-        targets = []
-
+        gained, action_required, targets = 0, None, []
         if is_ok:
             me["streak"] = int(me.get("streak") or 0) + 1
             me["correctCount"] = int(me.get("correctCount") or 0) + 1
@@ -915,7 +922,7 @@ def viktorina_answer(body: ViktorinaAnswerRequest, student=Depends(require_teleg
                 me["score"] = int(me.get("score") or 0) + gained
                 me["pendingAction"] = "chest"
                 action_required = "chest"
-            else:  # hack
+            else:
                 gained = 70 + speed_bonus
                 me["score"] = int(me.get("score") or 0) + gained
                 targets = [
@@ -971,8 +978,7 @@ def viktorina_action(body: ViktorinaActionRequest, student=Depends(require_teleg
         message = ""
 
         if body.action_type == "chest":
-            outcomes = ["gold_150", "gold_300", "double", "steal", "bomb"]
-            picked = random.choice(outcomes)
+            picked = random.choice(["gold_150", "gold_300", "double", "steal", "bomb"])
             if picked == "gold_150":
                 me["score"] = cur_score + 150
                 message = "🪙 Sandiqdan +150 Oltin chiqdi!"
@@ -1048,12 +1054,15 @@ def viktorina_violation(body: ViktorinaViolationRequest, student=Depends(require
 
 @app.post("/api/viktorina/force-start", dependencies=[Depends(require_admin)])
 def viktorina_force_start():
-    """Admin buyrug'i bilan 30 soniya kutmasdan darhol boshlash."""
     now = datetime.now(timezone.utc)
     with _arena_lock:
         room_id, rdata = _get_or_create_active_room("")
         if rdata.get("status") == "lobby":
             rdata["startsAt"] = now
+            rdata["forceStart"] = True
+            db().collection("viktorina_rooms").document(room_id).set(
+                {"startsAt": now, "forceStart": True}, merge=True
+            )
             rdata = _maybe_start_room(room_id, rdata)
     return {"room_id": room_id, "status": rdata["status"], "mode": rdata.get("mode")}
 
