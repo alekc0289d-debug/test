@@ -27,8 +27,14 @@ from config import settings
 from crypto import decrypt
 from emaktab import CaptchaRequired, LoginFailed, fetch_data, login
 from firebase_client import (
-    BatchWriter, check_login_exists, db, mark_error, read_credentials,
-    save_captcha_to_queue, save_credentials, save_sync,
+    BatchWriter,
+    check_login_exists,
+    db,
+    mark_error,
+    read_credentials,
+    save_captcha_to_queue,
+    save_credentials,
+    save_sync,
 )
 from quiet_hours import is_quiet_hours
 from quiz_bank import ALL_VIKTORINA_QUESTIONS, QUIZ_TOPICS, TOPICS_BY_ID
@@ -77,6 +83,25 @@ _TASK_TTL = 3600
 _register_slots = threading.BoundedSemaphore(2)
 _arena_lock = threading.Lock()
 
+# ============================================================
+# ✅ FIRESTORE O'QISHNI KAMAYTIRUVCHI CACHE
+# ============================================================
+_student_cache: dict = {}   # tg_id -> (student_dict, timestamp)
+_STUDENT_CACHE_TTL = 600    # 10 daqiqa
+
+_room_cache: dict = {}      # room_id -> (rdata, timestamp)
+_ROOM_CACHE_TTL = 3         # 3 soniya
+
+
+def _invalidate_room_cache(room_id: str):
+    if room_id:
+        _room_cache.pop(room_id, None)
+
+
+def _invalidate_student_cache(tg_id: int):
+    if tg_id:
+        _student_cache.pop(tg_id, None)
+
 
 def _send_tg_notify(tg_id, text: str, protect: bool = True):
     if not tg_id or not settings.bot_token:
@@ -117,12 +142,10 @@ def require_firebase_admin(authorization: str = Header(default="")):
     return {"uid": uid, "email": decoded.get("email", "")}
 
 
-# ✅ YANGI: Admin tekshirish (students kolleksiyasida bo'lmasa ishlatiladi)
 def _try_admin_as_student(tg_id: int, tg_user: dict):
-    """Agar tg_id admin bo'lsa, synthetic student dict qaytaradi. Aks holda None."""
+    """Agar tg_id admin bo'lsa, synthetic student dict qaytaradi."""
     client = db()
 
-    # 1) Env var: ADMIN_TELEGRAM_IDS=123,456
     ids_env = getattr(settings, "admin_telegram_ids", "") or os.getenv("ADMIN_TELEGRAM_IDS", "") or ""
     admin_ids = set()
     for chunk in str(ids_env).split(","):
@@ -140,7 +163,6 @@ def _try_admin_as_student(tg_id: int, tg_user: dict):
             "isAdmin": True,
         }
 
-    # 2) Firestore users kolleksiyasida role="admin" va telegramId mos
     for field in ("telegramId", "telegram_id", "tgId"):
         try:
             snap = list(client.collection("users").where(field, "==", tg_id).limit(1).stream())
@@ -194,12 +216,25 @@ def require_telegram_student(x_telegram_init_data: str = Header(default="")):
     except Exception:
         raise HTTPException(401, "Telegram foydalanuvchisi topilmadi")
 
+    # ✅ CACHE: student ma'lumotini 10 daqiqa ushlab turamiz
+    cached = _student_cache.get(tg_id)
+    if cached and time.time() - cached[1] < _STUDENT_CACHE_TTL:
+        return cached[0]
+
     client = db()
-    snap = list(client.collection("students").where("tgId", "==", tg_id).limit(1).stream())
+    try:
+        snap = list(client.collection("students").where("tgId", "==", tg_id).limit(1).stream())
+    except Exception as e:
+        # Firestore xatosi bo'lsa, cache'dan qaytaramiz (agar bor bo'lsa)
+        if cached:
+            log.warning("Firestore xato, cache'dan qaytarildi: %s", e)
+            return cached[0]
+        raise
+
     if not snap:
-        # ✅ YANGI: admin tekshirish
         admin_st = _try_admin_as_student(tg_id, tg_user)
         if admin_st:
+            _student_cache[tg_id] = (admin_st, time.time())
             return admin_st
         raise HTTPException(
             403,
@@ -208,6 +243,7 @@ def require_telegram_student(x_telegram_init_data: str = Header(default="")):
 
     st = snap[0].to_dict()
     st["id"] = snap[0].id
+    _student_cache[tg_id] = (st, time.time())
     return st
 
 
@@ -287,7 +323,6 @@ def set_status(task_id, step, message, progress, status="processing"):
 
 
 def _check_cooldown(sid: str, now: datetime):
-    # ✅ YANGI: adminlar uchun cooldown yo'q
     if sid.startswith("admin_"):
         return
     doc = db().collection("quiz_results").document(sid).get()
@@ -457,14 +492,19 @@ def sync_all_students(force: bool = False):
 def _process_captcha_answers():
     if is_quiet_hours():
         return
-    from main import sync_one
-    process_answered(sync_one)
+    try:
+        from main import sync_one
+        process_answered(sync_one)
+    except Exception as e:
+        # ✅ Quota tugasa ham bot ishlashda davom etadi
+        log.warning("Captcha answers xato: %s", e)
 
 
 TASHKENT_TZ = timezone(timedelta(hours=5))
 scheduler = BackgroundScheduler(timezone=TASHKENT_TZ)
 scheduler.add_job(sync_all_students, "cron", hour="*", minute=0, id="hourly_sync", max_instances=1, coalesce=True)
-scheduler.add_job(_process_captcha_answers, "interval", minutes=3, id="captcha_answers", max_instances=1, coalesce=True)
+# ✅ 3 daqiqadan 10 daqiqaga oshirildi — Firestore read'ni tejaydi
+scheduler.add_job(_process_captcha_answers, "interval", minutes=10, id="captcha_answers", max_instances=1, coalesce=True)
 
 
 @app.get("/")
@@ -654,12 +694,21 @@ def _build_viktorina_room(now: datetime) -> tuple[str, dict]:
 
 
 def _get_or_create_active_room(room_id: str = "") -> tuple[str, dict]:
+    # ✅ CACHE: 3 soniyalik cache — har chaqiruvda read qilmaydi
+    if room_id:
+        cached = _room_cache.get(room_id)
+        if cached and time.time() - cached[1] < _ROOM_CACHE_TTL:
+            return room_id, dict(cached[0])
+
     client = db()
     now = datetime.now(timezone.utc)
     if room_id:
         doc = client.collection("viktorina_rooms").document(room_id).get()
         if doc.exists:
-            return doc.id, doc.to_dict()
+            d = doc.to_dict()
+            _room_cache[doc.id] = (d, time.time())
+            return doc.id, d
+
     active = list(
         client.collection("viktorina_rooms")
         .where("classId", "==", settings.class_id)
@@ -671,8 +720,12 @@ def _get_or_create_active_room(room_id: str = "") -> tuple[str, dict]:
         d = active[0].to_dict()
         exp = d.get("expiresAt")
         if d.get("status") in ("lobby", "playing") and (not exp or exp > now):
+            _room_cache[active[0].id] = (d, time.time())
             return active[0].id, d
-    return _build_viktorina_room(now)
+
+    rid, rdata = _build_viktorina_room(now)
+    _room_cache[rid] = (rdata, time.time())
+    return rid, rdata
 
 
 def _maybe_start_room(room_id: str, rdata: dict) -> dict:
@@ -683,7 +736,6 @@ def _maybe_start_room(room_id: str, rdata: dict) -> dict:
     force = bool(rdata.get("forceStart"))
     starts_at = rdata.get("startsAt")
 
-    # ✅ YANGI: agar barcha o'yinchilar admin bo'lsa — darhol boshlash
     if players and all(p.get("isAdmin") for p in players.values()):
         force = True
 
@@ -693,6 +745,7 @@ def _maybe_start_room(room_id: str, rdata: dict) -> dict:
                 new_starts_at = now + timedelta(seconds=LOBBY_WAIT_SEC)
                 db().collection("viktorina_rooms").document(room_id).set({"startsAt": new_starts_at}, merge=True)
                 rdata["startsAt"] = new_starts_at
+                _invalidate_room_cache(room_id)
             return rdata
         if starts_at and now < starts_at:
             return rdata
@@ -707,6 +760,7 @@ def _maybe_start_room(room_id: str, rdata: dict) -> dict:
     upd = {"status": "playing", "mode": chosen_mode, "startedPlayingAt": now}
     db().collection("viktorina_rooms").document(room_id).set(upd, merge=True)
     rdata.update(upd)
+    _invalidate_room_cache(room_id)
     return rdata
 
 
@@ -728,11 +782,7 @@ def _maybe_send_group_podium(room_id: str, rdata: dict):
     if rdata.get("groupReported"):
         return
     players = rdata.get("players") or {}
-    # ✅ YANGI: adminlar "barcha tugatdi" tekshiruvidan chiqarib tashlanadi
-    active_players = [
-        p for p in players.values()
-        if not p.get("violated") and not p.get("isAdmin")
-    ]
+    active_players = [p for p in players.values() if not p.get("violated") and not p.get("isAdmin")]
     if not active_players or not all(p.get("finished") for p in active_players):
         return
     sdoc = db().collection("settings").document("general").get()
@@ -741,6 +791,7 @@ def _maybe_send_group_podium(room_id: str, rdata: dict):
         {"groupReported": True, "status": "finished", "finishedAt": datetime.now(timezone.utc)},
         merge=True,
     )
+    _invalidate_room_cache(room_id)
     if not gid:
         return
     lb = _arena_leaderboard(players)
@@ -768,7 +819,6 @@ def viktorina_join(body: ViktorinaLobbyRequest, student=Depends(require_telegram
         vote = body.vote if body.vote in GAME_MODES else (existing or {}).get("vote") or "gold"
         if existing:
             existing["avatar"] = avatar
-            # ✅ YANGI: isAdmin ni yangilash
             existing["isAdmin"] = bool(student.get("isAdmin"))
             if rdata.get("status") == "lobby":
                 existing["vote"] = vote
@@ -778,10 +828,11 @@ def viktorina_join(body: ViktorinaLobbyRequest, student=Depends(require_telegram
                 "name": student.get("fullName", "O'quvchi"),
                 "avatar": avatar, "vote": vote, "score": 0, "streak": 0, "qIndex": 0,
                 "correctCount": 0, "finished": False, "violated": False, "pendingAction": None,
-                "isAdmin": bool(student.get("isAdmin")),  # ✅ YANGI
+                "isAdmin": bool(student.get("isAdmin")),
             }
         rdata["players"] = players
         db().collection("viktorina_rooms").document(room_id).set({"players": players}, merge=True)
+        _invalidate_room_cache(room_id)
         rdata = _maybe_start_room(room_id, rdata)
     return {"room_id": room_id, "status": rdata["status"]}
 
@@ -797,6 +848,7 @@ def viktorina_restart(body: ViktorinaLobbyRequest, student=Depends(require_teleg
                 snap = ref.get()
                 if snap.exists:
                     ref.set({"status": "finished", "finishedAt": now}, merge=True)
+                _invalidate_room_cache(body.room_id)
             except Exception:
                 pass
         room_id, rdata = _get_or_create_active_room("")
@@ -820,6 +872,7 @@ def viktorina_restart(body: ViktorinaLobbyRequest, student=Depends(require_teleg
             }
         rdata["players"] = players
         db().collection("viktorina_rooms").document(room_id).set({"players": players}, merge=True)
+        _invalidate_room_cache(room_id)
         rdata = _maybe_start_room(room_id, rdata)
     return {"room_id": room_id, "status": rdata.get("status", "lobby")}
 
@@ -830,6 +883,8 @@ def viktorina_state(room_id: str = "", student=Depends(require_telegram_student)
     with _arena_lock:
         room_id, rdata = _get_or_create_active_room(room_id)
         rdata = _maybe_start_room(room_id, rdata)
+        # ✅ State javobini cache'ga yozamiz
+        _room_cache[room_id] = (dict(rdata), time.time())
     sid = student["id"]
     players = rdata.get("players") or {}
     me = players.get(sid)
@@ -909,8 +964,8 @@ def viktorina_answer(body: ViktorinaAnswerRequest, student=Depends(require_teleg
             me["streak"] = 0
         players[sid] = me
         ref.set({"players": players, "events": events[-15:]}, merge=True)
+        _invalidate_room_cache(body.room_id)
         if finished_now and not action_required:
-            # ✅ YANGI: admin uchun statistika yozilmaydi
             if not student.get("isAdmin"):
                 db().collection("students").document(sid).set(
                     {"groupQuizCorrect": firestore.Increment(int(me["correctCount"]))},
@@ -979,8 +1034,8 @@ def viktorina_action(body: ViktorinaActionRequest, student=Depends(require_teleg
         me["pendingAction"] = None
         players[sid] = me
         ref.set({"players": players, "events": events[-15:]}, merge=True)
+        _invalidate_room_cache(body.room_id)
         if me.get("finished"):
-            # ✅ YANGI: admin uchun statistika yozilmaydi
             if not student.get("isAdmin"):
                 db().collection("students").document(sid).set(
                     {"groupQuizCorrect": firestore.Increment(int(me.get("correctCount") or 0))},
@@ -1004,6 +1059,7 @@ def viktorina_violation(body: ViktorinaViolationRequest, student=Depends(require
                 players[sid]["score"] = 0
                 players[sid]["finished"] = True
                 ref.set({"players": players}, merge=True)
+                _invalidate_room_cache(body.room_id)
     _record_violation(student, body.room_id, body.reason, "viktorina_rooms")
     return {"status": "recorded"}
 
@@ -1017,6 +1073,7 @@ def viktorina_force_start():
             rdata["startsAt"] = now
             rdata["forceStart"] = True
             db().collection("viktorina_rooms").document(room_id).set({"startsAt": now, "forceStart": True}, merge=True)
+            _invalidate_room_cache(room_id)
             rdata = _maybe_start_room(room_id, rdata)
     return {"room_id": room_id, "status": rdata["status"], "mode": rdata.get("mode")}
 
