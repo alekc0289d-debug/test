@@ -225,7 +225,6 @@ def require_telegram_student(x_telegram_init_data: str = Header(default="")):
     try:
         snap = list(client.collection("students").where("tgId", "==", tg_id).limit(1).stream())
     except Exception as e:
-        # Firestore xatosi bo'lsa, cache'dan qaytaramiz (agar bor bo'lsa)
         if cached:
             log.warning("Firestore xato, cache'dan qaytarildi: %s", e)
             return cached[0]
@@ -452,12 +451,26 @@ def do_register(task_id, req: RegisterRequest):
 
 
 def sync_all_students(force: bool = False):
+    """✅ TUZATILDI: stream darhol yopiladi, keyin sekin sync amalga oshiriladi.
+    Bu DEADLINE_EXCEEDED xatosini oldini oladi."""
     if not force and is_quiet_hours():
         return
     try:
         client = db()
-        for sdoc in client.collection("students").stream():
+
+        # ✅ 1-qadam: barcha student'larni xotiraga yuklaymiz (stream darhol yopiladi)
+        try:
+            student_docs = list(client.collection("students").stream(timeout=120))
+        except Exception as e:
+            log.error("Student ro'yxatini olishda xato: %s", e)
+            return
+
+        log.info("Sync boshlandi: %d ta student", len(student_docs))
+
+        # ✅ 2-qadam: xotiradagi ro'yxat bo'yicha iteratsiya (stream ochiq emas)
+        for sdoc in student_docs:
             sid = sdoc.id
+            creds = None
             try:
                 creds = read_credentials(sid)
                 if creds.get("status") == "captcha_required":
@@ -477,7 +490,8 @@ def sync_all_students(force: bool = False):
                 try:
                     save_captcha_to_queue(
                         sid, ce.captcha_image or "", ce.cookies or [], ce.hidden_fields or {},
-                        ce.login or creds["login"], ce.password or decrypt(creds["passwordEncrypted"]),
+                        ce.login or (creds or {}).get("login", ""),
+                        ce.password or decrypt((creds or {}).get("passwordEncrypted", "")),
                         ce.captcha_input_selector,
                     )
                     mark_error(sid, "captcha_required", str(ce))
@@ -503,7 +517,7 @@ def _process_captcha_answers():
 TASHKENT_TZ = timezone(timedelta(hours=5))
 scheduler = BackgroundScheduler(timezone=TASHKENT_TZ)
 scheduler.add_job(sync_all_students, "cron", hour="*", minute=0, id="hourly_sync", max_instances=1, coalesce=True)
-# ✅ 3 daqiqadan 10 daqiqaga oshirildi — Firestore read'ni tejaydi
+# ✅ 3 daqiqadan 10 daqiqaga — Firestore read'ni tejaydi
 scheduler.add_job(_process_captcha_answers, "interval", minutes=10, id="captcha_answers", max_instances=1, coalesce=True)
 
 
@@ -694,7 +708,6 @@ def _build_viktorina_room(now: datetime) -> tuple[str, dict]:
 
 
 def _get_or_create_active_room(room_id: str = "") -> tuple[str, dict]:
-    # ✅ CACHE: 3 soniyalik cache — har chaqiruvda read qilmaydi
     if room_id:
         cached = _room_cache.get(room_id)
         if cached and time.time() - cached[1] < _ROOM_CACHE_TTL:
@@ -883,7 +896,6 @@ def viktorina_state(room_id: str = "", student=Depends(require_telegram_student)
     with _arena_lock:
         room_id, rdata = _get_or_create_active_room(room_id)
         rdata = _maybe_start_room(room_id, rdata)
-        # ✅ State javobini cache'ga yozamiz
         _room_cache[room_id] = (dict(rdata), time.time())
     sid = student["id"]
     players = rdata.get("players") or {}
