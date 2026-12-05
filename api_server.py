@@ -1,11 +1,13 @@
 """eMaktab tekshirish + Himoyalangan Test & Blooket-style Viktorina Arena API."""
 
+import gc                                    # ✅ YANGI
 import hashlib
 import hmac
 import json
 import logging
 import os
 import random
+import subprocess                            # ✅ YANGI
 import threading
 import time
 import uuid
@@ -27,14 +29,8 @@ from config import settings
 from crypto import decrypt
 from emaktab import CaptchaRequired, LoginFailed, fetch_data, login
 from firebase_client import (
-    BatchWriter,
-    check_login_exists,
-    db,
-    mark_error,
-    read_credentials,
-    save_captcha_to_queue,
-    save_credentials,
-    save_sync,
+    BatchWriter, check_login_exists, db, mark_error, read_credentials,
+    save_captcha_to_queue, save_credentials, save_sync,
 )
 from quiet_hours import is_quiet_hours
 from quiz_bank import ALL_VIKTORINA_QUESTIONS, QUIZ_TOPICS, TOPICS_BY_ID
@@ -84,13 +80,47 @@ _register_slots = threading.BoundedSemaphore(2)
 _arena_lock = threading.Lock()
 
 # ============================================================
-# ✅ FIRESTORE O'QISHNI KAMAYTIRUVCHI CACHE
+# ✅ YANGI: SYNC LOCK + THREAD/CHROME BOSHQARUV
 # ============================================================
-_student_cache: dict = {}   # tg_id -> (student_dict, timestamp)
-_STUDENT_CACHE_TTL = 600    # 10 daqiqa
+_SYNC_LOCK = threading.Lock()             # bir vaqtda faqat 1 sync
+_THREAD_LIMIT_WARN = 100                  # ogohlantirish chegarasi
+_THREAD_LIMIT_STOP = 140                  # to'xtatish chegarasi
+_CHROME_CLEANUP_EVERY = 3                 # har 3 studentda chrome cleanup
 
-_room_cache: dict = {}      # room_id -> (rdata, timestamp)
-_ROOM_CACHE_TTL = 3         # 3 soniya
+
+def _thread_count() -> int:
+    try:
+        return threading.active_count()
+    except Exception:
+        return 0
+
+
+def _cleanup_chrome():
+    """Zombie Chrome/ChromeDriver processlarni o'ldirish + GC."""
+    try:
+        subprocess.run(["pkill", "-9", "-f", "chromedriver"],
+                       timeout=5, capture_output=True)
+    except Exception:
+        pass
+    try:
+        subprocess.run(["pkill", "-9", "-f", "chrome"],
+                       timeout=5, capture_output=True)
+    except Exception:
+        pass
+    try:
+        gc.collect()
+    except Exception:
+        pass
+
+
+# ============================================================
+# ✅ CACHE (o'zgarishsiz)
+# ============================================================
+_student_cache: dict = {}
+_STUDENT_CACHE_TTL = 600
+
+_room_cache: dict = {}
+_ROOM_CACHE_TTL = 3
 
 
 def _invalidate_room_cache(room_id: str):
@@ -143,9 +173,7 @@ def require_firebase_admin(authorization: str = Header(default="")):
 
 
 def _try_admin_as_student(tg_id: int, tg_user: dict):
-    """Agar tg_id admin bo'lsa, synthetic student dict qaytaradi."""
     client = db()
-
     ids_env = getattr(settings, "admin_telegram_ids", "") or os.getenv("ADMIN_TELEGRAM_IDS", "") or ""
     admin_ids = set()
     for chunk in str(ids_env).split(","):
@@ -156,13 +184,10 @@ def _try_admin_as_student(tg_id: int, tg_user: dict):
         first = tg_user.get("first_name") or "Admin"
         last = tg_user.get("last_name") or ""
         return {
-            "id": f"admin_{tg_id}",
-            "tgId": tg_id,
+            "id": f"admin_{tg_id}", "tgId": tg_id,
             "fullName": f"{first} {last}".strip() or "Admin",
-            "firstName": first, "lastName": last,
-            "isAdmin": True,
+            "firstName": first, "lastName": last, "isAdmin": True,
         }
-
     for field in ("telegramId", "telegram_id", "tgId"):
         try:
             snap = list(client.collection("users").where(field, "==", tg_id).limit(1).stream())
@@ -174,13 +199,10 @@ def _try_admin_as_student(tg_id: int, tg_user: dict):
                 first = tg_user.get("first_name") or u.get("firstName") or "Admin"
                 last = tg_user.get("last_name") or u.get("lastName") or ""
                 return {
-                    "id": f"admin_{tg_id}",
-                    "tgId": tg_id,
+                    "id": f"admin_{tg_id}", "tgId": tg_id,
                     "fullName": u.get("fullName") or f"{first} {last}".strip() or "Admin",
-                    "firstName": first, "lastName": last,
-                    "isAdmin": True,
+                    "firstName": first, "lastName": last, "isAdmin": True,
                 }
-
     return None
 
 
@@ -189,41 +211,34 @@ def require_telegram_student(x_telegram_init_data: str = Header(default="")):
         raise HTTPException(503, "BOT_TOKEN serverda sozlanmagan")
     if not x_telegram_init_data:
         raise HTTPException(401, "Telegram initData kerak")
-
     try:
         pairs = dict(parse_qsl(x_telegram_init_data, strict_parsing=True))
     except Exception:
         raise HTTPException(401, "initData formati noto'g'ri")
-
     received_hash = pairs.pop("hash", "")
     if not received_hash:
         raise HTTPException(401, "initData hash yo'q")
-
     auth_date = int(pairs.get("auth_date") or 0)
     if time.time() - auth_date > 86400:
         raise HTTPException(401, "Telegram sessiyasi eskirgan, botdan qayta oching")
-
     data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
     secret_key = hmac.new(b"WebAppData", settings.bot_token.encode(), hashlib.sha256).digest()
     computed_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
-
     if not hmac.compare_digest(computed_hash, received_hash):
         raise HTTPException(401, "Telegram imzosi noto'g'ri")
-
     try:
         tg_user = json.loads(pairs.get("user") or "{}")
         tg_id = int(tg_user["id"])
     except Exception:
         raise HTTPException(401, "Telegram foydalanuvchisi topilmadi")
 
-    # ✅ CACHE: student ma'lumotini 10 daqiqa ushlab turamiz
     cached = _student_cache.get(tg_id)
     if cached and time.time() - cached[1] < _STUDENT_CACHE_TTL:
         return cached[0]
 
     client = db()
     try:
-        snap = list(client.collection("students").where("tgId", "==", tg_id).limit(1).stream())
+        snap = list(client.collection("students").where("tgId", "==", tg_id).limit(1).stream(timeout=30))
     except Exception as e:
         if cached:
             log.warning("Firestore xato, cache'dan qaytarildi: %s", e)
@@ -235,10 +250,7 @@ def require_telegram_student(x_telegram_init_data: str = Header(default="")):
         if admin_st:
             _student_cache[tg_id] = (admin_st, time.time())
             return admin_st
-        raise HTTPException(
-            403,
-            "Siz botda ro'yxatdan o'tmagansiz. Botda /start bosib telefon raqamingizni yuboring.",
-        )
+        raise HTTPException(403, "Siz botda ro'yxatdan o'tmagansiz. Botda /start bosib telefon raqamingizni yuboring.")
 
     st = snap[0].to_dict()
     st["id"] = snap[0].id
@@ -324,7 +336,10 @@ def set_status(task_id, step, message, progress, status="processing"):
 def _check_cooldown(sid: str, now: datetime):
     if sid.startswith("admin_"):
         return
-    doc = db().collection("quiz_results").document(sid).get()
+    try:
+        doc = db().collection("quiz_results").document(sid).get(timeout=10)
+    except Exception:
+        return
     if doc.exists:
         cooldown_ts = doc.to_dict().get("cooldownUntil")
         if cooldown_ts and cooldown_ts > now:
@@ -356,7 +371,7 @@ def _record_violation(student: dict, ref_id: str, reason: str, kind: str):
 
 
 # ============================================================
-# RO'YXATDAN O'TISH + ADMIN
+# RO'YXATDAN O'TISH
 # ============================================================
 def do_register(task_id, req: RegisterRequest):
     try:
@@ -450,27 +465,56 @@ def do_register(task_id, req: RegisterRequest):
         set_status(task_id, "error", "Kutilmagan xatolik yuz berdi.", 0, "error")
 
 
+# ============================================================
+# ✅ TUZATILDI: SYNC (thread leak + Chrome cleanup)
+# ============================================================
 def sync_all_students(force: bool = False):
-    """✅ TUZATILDI: stream darhol yopiladi, keyin sekin sync amalga oshiriladi.
-    Bu DEADLINE_EXCEEDED xatosini oldini oladi."""
+    """Sync — faqat 1 ta instance ishlaydi, thread limit tekshiriladi,
+    Chrome cleanup va GC har necha studentda."""
     if not force and is_quiet_hours():
         return
-    try:
-        client = db()
 
-        # ✅ 1-qadam: barcha student'larni xotiraga yuklaymiz (stream darhol yopiladi)
+    # Bir vaqtda faqat 1 sync
+    if not _SYNC_LOCK.acquire(blocking=False):
+        log.warning("Sync allaqachon ishlamoqda, o'tkazib yuborildi")
+        return
+
+    try:
+        # Boshlashdan oldin tozalash
+        _cleanup_chrome()
+
+        # Thread limit tekshirish
+        tc = _thread_count()
+        if tc > _THREAD_LIMIT_STOP:
+            log.error("Sync o'tkazib yuborildi: thread limit (%d)", tc)
+            return
+
+        client = db()
         try:
             student_docs = list(client.collection("students").stream(timeout=120))
         except Exception as e:
             log.error("Student ro'yxatini olishda xato: %s", e)
             return
 
-        log.info("Sync boshlandi: %d ta student", len(student_docs))
+        log.info("Sync boshlandi: %d ta student, threads: %d", len(student_docs), _thread_count())
 
-        # ✅ 2-qadam: xotiradagi ro'yxat bo'yicha iteratsiya (stream ochiq emas)
-        for sdoc in student_docs:
+        for idx, sdoc in enumerate(student_docs):
             sid = sdoc.id
             creds = None
+
+            # Har N studentda Chrome cleanup
+            if idx > 0 and idx % _CHROME_CLEANUP_EVERY == 0:
+                _cleanup_chrome()
+                log.info("Chrome cleanup (idx=%d, threads=%d)", idx, _thread_count())
+
+            # Thread limit tekshirish
+            tc = _thread_count()
+            if tc > _THREAD_LIMIT_STOP:
+                log.error("Thread limit tugadi (%d), sync to'xtatildi (idx=%d)", tc, idx)
+                break
+            elif tc > _THREAD_LIMIT_WARN:
+                log.warning("Thread limit yaqin (%d, idx=%d)", tc, idx)
+
             try:
                 creds = read_credentials(sid)
                 if creds.get("status") == "captcha_required":
@@ -499,31 +543,61 @@ def sync_all_students(force: bool = False):
                     pass
             except Exception as e:
                 log.error("[%s] Sync xato: %s", sid[:12], e)
+            finally:
+                # Har studentdan keyin GC
+                try:
+                    gc.collect()
+                except Exception:
+                    pass
     except Exception:
         log.exception("Auto-sync xato")
+    finally:
+        # Yakunda tozalash
+        _cleanup_chrome()
+        _SYNC_LOCK.release()
+        log.info("Sync tugadi, threads: %d", _thread_count())
 
 
 def _process_captcha_answers():
+    """Captcha answers — thread limit va timeout bilan."""
     if is_quiet_hours():
+        return
+    if _thread_count() > _THREAD_LIMIT_STOP:
+        log.warning("Captcha job o'tkazib yuborildi: thread limit (%d)", _thread_count())
+        return
+    if not _SYNC_LOCK.acquire(blocking=False):
+        log.info("Captcha job o'tkazib yuborildi: sync ishlamoqda")
         return
     try:
         from main import sync_one
         process_answered(sync_one)
     except Exception as e:
-        # ✅ Quota tugasa ham bot ishlashda davom etadi
         log.warning("Captcha answers xato: %s", e)
+    finally:
+        try:
+            gc.collect()
+        except Exception:
+            pass
+        _SYNC_LOCK.release()
 
 
 TASHKENT_TZ = timezone(timedelta(hours=5))
 scheduler = BackgroundScheduler(timezone=TASHKENT_TZ)
-scheduler.add_job(sync_all_students, "cron", hour="*", minute=0, id="hourly_sync", max_instances=1, coalesce=True)
-# ✅ 3 daqiqadan 10 daqiqaga — Firestore read'ni tejaydi
-scheduler.add_job(_process_captcha_answers, "interval", minutes=10, id="captcha_answers", max_instances=1, coalesce=True)
+scheduler.add_job(
+    sync_all_students, "cron", hour="*", minute=0,
+    id="hourly_sync", max_instances=1, coalesce=True,
+    misfire_grace_time=300,
+)
+scheduler.add_job(
+    _process_captcha_answers, "interval", minutes=10,
+    id="captcha_answers", max_instances=1, coalesce=True,
+    misfire_grace_time=120,
+)
 
 
 @app.get("/")
 def root():
-    return {"status": "ok", "message": "Maktab API ishlayapti"}
+    return {"status": "ok", "message": "Maktab API ishlayapti", "threads": _thread_count()}
 
 
 @app.post("/api/register")
@@ -592,8 +666,11 @@ def reveal_student_creds(student_id: str, body: CredRevealRequest, admin=Depends
 # ============================================================
 @app.get("/api/quiz/topics")
 def quiz_topics(student=Depends(require_telegram_student)):
-    doc = db().collection("quiz_results").document(student["id"]).get()
-    best = (doc.to_dict() if doc.exists else {}).get("bestByTopic") or {}
+    try:
+        doc = db().collection("quiz_results").document(student["id"]).get(timeout=10)
+    except Exception:
+        doc = None
+    best = (doc.to_dict() if doc and doc.exists else {}).get("bestByTopic") or {}
     return {
         "fullName": student.get("fullName", "O'quvchi"),
         "bestByTopic": best,
@@ -647,7 +724,7 @@ def quiz_submit(body: QuizSubmitRequest, student=Depends(require_telegram_studen
     sid = student["id"]
     now = datetime.now(timezone.utc)
     sref = client.collection("quiz_sessions").document(body.session_id)
-    snap = sref.get()
+    snap = sref.get(timeout=10)
     if not snap.exists:
         raise HTTPException(404, "Sessiya topilmadi")
     sdata = snap.to_dict()
@@ -670,7 +747,7 @@ def quiz_submit(body: QuizSubmitRequest, student=Depends(require_telegram_studen
     points = round(correct_cnt / total_q * float(sdata.get("maxPoints") or 20), 1)
     sref.set({"status": "submitted", "correct": correct_cnt, "percent": percent, "points": points, "endedAt": now}, merge=True)
     rref = client.collection("quiz_results").document(sid)
-    rsnap = rref.get()
+    rsnap = rref.get(timeout=10)
     existing = rsnap.to_dict() if rsnap.exists else {}
     best_map = dict(existing.get("bestByTopic") or {})
     tid = sdata["topicId"]
@@ -712,22 +789,20 @@ def _get_or_create_active_room(room_id: str = "") -> tuple[str, dict]:
         cached = _room_cache.get(room_id)
         if cached and time.time() - cached[1] < _ROOM_CACHE_TTL:
             return room_id, dict(cached[0])
-
     client = db()
     now = datetime.now(timezone.utc)
     if room_id:
-        doc = client.collection("viktorina_rooms").document(room_id).get()
+        doc = client.collection("viktorina_rooms").document(room_id).get(timeout=10)
         if doc.exists:
             d = doc.to_dict()
             _room_cache[doc.id] = (d, time.time())
             return doc.id, d
-
     active = list(
         client.collection("viktorina_rooms")
         .where("classId", "==", settings.class_id)
         .order_by("createdAt", direction=firestore.Query.DESCENDING)
         .limit(1)
-        .stream()
+        .stream(timeout=15)
     )
     if active:
         d = active[0].to_dict()
@@ -735,7 +810,6 @@ def _get_or_create_active_room(room_id: str = "") -> tuple[str, dict]:
         if d.get("status") in ("lobby", "playing") and (not exp or exp > now):
             _room_cache[active[0].id] = (d, time.time())
             return active[0].id, d
-
     rid, rdata = _build_viktorina_room(now)
     _room_cache[rid] = (rdata, time.time())
     return rid, rdata
@@ -748,10 +822,8 @@ def _maybe_start_room(room_id: str, rdata: dict) -> dict:
     players = rdata.get("players") or {}
     force = bool(rdata.get("forceStart"))
     starts_at = rdata.get("startsAt")
-
     if players and all(p.get("isAdmin") for p in players.values()):
         force = True
-
     if not force:
         if len(players) < MIN_VIKTORINA_PLAYERS:
             if not starts_at or now >= starts_at:
@@ -762,7 +834,6 @@ def _maybe_start_room(room_id: str, rdata: dict) -> dict:
             return rdata
         if starts_at and now < starts_at:
             return rdata
-
     votes = Counter(p.get("vote") for p in players.values() if p.get("vote") in GAME_MODES)
     if votes:
         top_cnt = votes.most_common(1)[0][1]
@@ -798,7 +869,7 @@ def _maybe_send_group_podium(room_id: str, rdata: dict):
     active_players = [p for p in players.values() if not p.get("violated") and not p.get("isAdmin")]
     if not active_players or not all(p.get("finished") for p in active_players):
         return
-    sdoc = db().collection("settings").document("general").get()
+    sdoc = db().collection("settings").document("general").get(timeout=10)
     gid = (sdoc.to_dict() if sdoc.exists else {}).get("classGroupId")
     db().collection("viktorina_rooms").document(room_id).set(
         {"groupReported": True, "status": "finished", "finishedAt": datetime.now(timezone.utc)},
@@ -858,7 +929,7 @@ def viktorina_restart(body: ViktorinaLobbyRequest, student=Depends(require_teleg
         if body.room_id:
             try:
                 ref = db().collection("viktorina_rooms").document(body.room_id)
-                snap = ref.get()
+                snap = ref.get(timeout=10)
                 if snap.exists:
                     ref.set({"status": "finished", "finishedAt": now}, merge=True)
                 _invalidate_room_cache(body.room_id)
@@ -925,7 +996,7 @@ def viktorina_answer(body: ViktorinaAnswerRequest, student=Depends(require_teleg
     _check_cooldown(sid, now)
     with _arena_lock:
         ref = db().collection("viktorina_rooms").document(body.room_id)
-        snap = ref.get()
+        snap = ref.get(timeout=10)
         if not snap.exists:
             raise HTTPException(404, "Xona topilmadi")
         rdata = _maybe_start_room(body.room_id, snap.to_dict())
@@ -996,7 +1067,7 @@ def viktorina_action(body: ViktorinaActionRequest, student=Depends(require_teleg
     sid = student["id"]
     with _arena_lock:
         ref = db().collection("viktorina_rooms").document(body.room_id)
-        snap = ref.get()
+        snap = ref.get(timeout=10)
         if not snap.exists:
             raise HTTPException(404, "Xona topilmadi")
         rdata = snap.to_dict()
@@ -1062,7 +1133,7 @@ def viktorina_violation(body: ViktorinaViolationRequest, student=Depends(require
     sid = student["id"]
     with _arena_lock:
         ref = db().collection("viktorina_rooms").document(body.room_id)
-        snap = ref.get()
+        snap = ref.get(timeout=10)
         if snap.exists:
             rdata = snap.to_dict()
             players = dict(rdata.get("players") or {})
@@ -1099,15 +1170,24 @@ def sync_now():
 @app.post("/api/cleanup-orphans", dependencies=[Depends(require_admin)])
 def cleanup_orphans():
     client = db()
-    student_ids = {s.id for s in client.collection("students").stream()}
+    student_ids = {s.id for s in client.collection("students").stream(timeout=120)}
     deleted, w = 0, BatchWriter(client)
     for coll in ("grades", "schedule", "subjects", "student_quests", "quiz_results"):
-        for g in client.collection(coll).stream():
+        for g in client.collection(coll).stream(timeout=120):
             sid = g.to_dict().get("studentId") or g.id
             if sid and sid not in student_ids:
                 w.delete(g.reference); deleted += 1
     w.flush()
     return {"deleted": deleted}
+
+
+@app.post("/api/admin/cleanup-chrome", dependencies=[Depends(require_admin)])
+def cleanup_chrome_endpoint():
+    """Qo'lda Chrome tozalash (favqulodda holat uchun)."""
+    before = _thread_count()
+    _cleanup_chrome()
+    after = _thread_count()
+    return {"before": before, "after": after, "freed": before - after}
 
 
 if __name__ == "__main__":
