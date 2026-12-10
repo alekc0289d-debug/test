@@ -16,8 +16,8 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-from config import settings
 from captcha_solver import solve_captcha
+from config import settings
 
 log = logging.getLogger(__name__)
 
@@ -25,9 +25,16 @@ TASHKENT_TZ = timezone(timedelta(hours=5))
 
 
 class CaptchaRequired(RuntimeError):
-    def __init__(self, msg, captcha_image=None, cookies=None,
-                 hidden_fields=None, login=None, password=None,
-                 captcha_input_selector=None):
+    def __init__(
+        self,
+        msg,
+        captcha_image=None,
+        cookies=None,
+        hidden_fields=None,
+        login=None,
+        password=None,
+        captcha_input_selector=None,
+    ):
         super().__init__(msg)
         self.captcha_image = captcha_image
         self.cookies = cookies or []
@@ -48,9 +55,6 @@ class LoginResult:
 
 
 def _kill_tree(pid: int):
-    """pid va uning barcha avlodlarini (Linux /proc orqali) majburan to'xtatadi.
-    Chrome ko'p bolalik jarayon ochadi — faqat chromedriver'ni o'ldirish
-    yetmaydi, bolalari xotirada qolib ketadi."""
     import signal
 
     children: dict = {}
@@ -61,7 +65,6 @@ def _kill_tree(pid: int):
             try:
                 with open(f"/proc/{name}/stat") as f:
                     stat = f.read()
-                # "pid (comm) S ppid ..." — comm ichida bo'sh joy/qavs bo'lishi mumkin
                 ppid = int(stat.rsplit(")", 1)[1].split()[1])
                 children.setdefault(ppid, []).append(int(name))
             except Exception:
@@ -74,7 +77,7 @@ def _kill_tree(pid: int):
         p = stack.pop()
         order.append(p)
         stack.extend(children.get(p, []))
-    for p in reversed(order):  # avval avlodlar, oxirida o'zi
+    for p in reversed(order):
         try:
             os.kill(p, signal.SIGKILL)
         except Exception:
@@ -82,8 +85,6 @@ def _kill_tree(pid: int):
 
 
 _CHROME_SLOTS = threading.BoundedSemaphore(int(os.getenv("MAX_CHROME", "2")))
-# Bitta Chrome seansining ENG KO'P umri. Undan oshsa, majburan o'chiriladi
-# (osilib qolgan ish butun serverni soatlab band qilib turmasligi uchun).
 _CHROME_MAX_SECONDS = int(os.getenv("CHROME_MAX_SECONDS", "420"))
 _CHROME_WAIT = int(os.getenv("CHROME_WAIT_SECONDS", "240"))
 _PAGE_LOAD_TIMEOUT = int(os.getenv("PAGE_LOAD_TIMEOUT", "90"))
@@ -101,18 +102,10 @@ def create_driver():
         "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
         "AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36"
     )
-    # Docker/Railway'da Chrome aniq joyga o'rnatiladi (Dockerfile'ga
-    # qarang). CHROME_BIN berilgan bo'lsa, Selenium Manager tasodifiy
-    # versiyani tusmollab, mavjud bo'lmagan chromedriver yuklab olishi
-    # (va keyin ishga tushmay qolishi) o'rniga shu aniq brauzerni
-    # ishlatadi.
     chrome_bin = os.getenv("CHROME_BIN")
     if chrome_bin:
         o.binary_location = chrome_bin
 
-    # Bir vaqtda ochiq Chrome soni cheklanadi. Har biri 300-500 MB xotira
-    # oladi; soatlik sync, captcha ishi va ro'yxatdan o'tish bir vaqtda
-    # Chrome ochsa, konteyner xotirasi tugab, server "qotib" qolardi.
     if not _CHROME_SLOTS.acquire(timeout=_CHROME_WAIT):
         raise RuntimeError(
             "Chrome band (navbat uzoq davom etdi) — keyinroq urinib ko'ring"
@@ -125,14 +118,12 @@ def create_driver():
             try:
                 drv = webdriver.Chrome(options=o)
                 break
-            except Exception as e:  # vaqtinchalik ishga tushmay qolish
+            except Exception as e:
                 last = e
                 log.warning("Chrome ishga tushmadi (urinish %s/2): %s", attempt, e)
                 time.sleep(2)
         if drv is None:
             raise last
-        # Avval vaqt chegarasi yo'q edi (standart ~5 daqiqa) — bitta sust
-        # sahifa butun ishni uzoq muddat band qilib qo'yardi.
         drv.set_page_load_timeout(_PAGE_LOAD_TIMEOUT)
         drv.set_script_timeout(30)
     except BaseException:
@@ -157,15 +148,13 @@ def create_driver():
 
     def _watchdog_fire():
         log.error(
-            "Chrome seansi %s soniyadan oshdi (osilib qolgan) — "
-            "majburan to'xtatilmoqda", _CHROME_MAX_SECONDS,
+            "Chrome seansi %s soniyadan oshdi — majburan to'xtatilmoqda",
+            _CHROME_MAX_SECONDS,
         )
         try:
             _kill_tree(drv.service.process.pid)
         except Exception as e:
             log.warning("watchdog: jarayonni to'xtatib bo'lmadi: %s", e)
-        # Osilib qolgan oqim hech qachon quit() chaqirmasa ham joy
-        # bo'shaydi — aks holda keyingi barcha ishlar abadiy kutib qoladi.
         _release_once()
 
     _timer = threading.Timer(_CHROME_MAX_SECONDS, _watchdog_fire)
@@ -176,7 +165,7 @@ def create_driver():
         _timer.cancel()
         try:
             _orig_quit()
-        except Exception as e:  # jarayon allaqachon o'lgan bo'lishi mumkin
+        except Exception as e:
             log.debug("quit() xatosi (e'tiborsiz): %s", e)
         finally:
             _release_once()
@@ -198,7 +187,6 @@ def _hc(d):
 
 
 def _grab_captcha(d):
-    """Sahifadagi JORIY captcha rasmi (base64) yoki None."""
     try:
         img = d.find_element(
             By.CSS_SELECTOR, 'img[id*="captcha"], img[src*="captcha"]'
@@ -235,33 +223,13 @@ def login(login, password, driver=None):
             EC.presence_of_element_located((By.NAME, "login"))
         )
 
-        hf = {}
-        try:
-            for el in d.find_elements(
-                By.CSS_SELECTOR, 'form input[type="hidden"]'
-            ):
-                n = el.get_attribute("name")
-                v = el.get_attribute("value") or ""
-                if n:
-                    hf[n] = v
-        except Exception:
-            pass
-
+        hf = _grab_hidden(d)
         _slow(d.find_element(By.NAME, "login"), login)
         _slow(d.find_element(By.NAME, "password"), password)
 
         if _hc(d):
             log.info("CAPTCHA")
-            cb64 = None
-            try:
-                img = d.find_element(
-                    By.CSS_SELECTOR,
-                    'img[id*="captcha"], img[src*="captcha"]'
-                )
-                cb64 = _b64.b64encode(img.screenshot_as_png).decode()
-            except Exception:
-                pass
-
+            cb64 = _grab_captcha(d)
             sol = None
             submitted = False
             if cb64:
@@ -276,13 +244,13 @@ def login(login, password, driver=None):
                     inp = d.find_element(
                         By.CSS_SELECTOR,
                         'input[name="Captcha.Input"], '
-                        'input[id*="captcha"], input[name="captcha"]'
+                        'input[id*="captcha"], input[name="captcha"]',
                     )
                     inp.clear()
                     inp.send_keys(sol)
                     d.find_element(
                         By.CSS_SELECTOR,
-                        'button[type="submit"], input[type="submit"]'
+                        'button[type="submit"], input[type="submit"]',
                     ).click()
                     submitted = True
                     WebDriverWait(d, 30).until(
@@ -292,10 +260,6 @@ def login(login, password, driver=None):
                 except Exception:
                     pass
 
-            # Avtomatik yechish muvaffaqiyatsiz bo'lsa, sahifa YANGI captcha
-            # bilan qayta yuklangan. Avval adminga ESKI rasm ko'rsatilardi,
-            # cookie/token esa YANGI sahifaniki edi — admin to'g'ri javob
-            # yozsa ham "captcha xato" chiqardi. Endi joriy rasm olinadi.
             if submitted:
                 try:
                     if _hc(d):
@@ -326,7 +290,7 @@ def login(login, password, driver=None):
                 hidden_fields=hf,
                 login=login,
                 password=password,
-                captcha_input_selector='input[name="Captcha.Input"]'
+                captcha_input_selector='input[name="Captcha.Input"]',
             )
 
         d.find_element(
@@ -376,8 +340,12 @@ def _ex(h, m):
 
 def _d(ts):
     try:
-        dt = datetime.fromtimestamp(int(ts), tz=TASHKENT_TZ)
-        date_str = dt.date().isoformat()
+        if isinstance(ts, str) and re.match(r"^\d{4}-\d{2}-\d{2}", ts.strip()):
+            date_str = ts.strip()[:10]
+            dt = datetime.fromisoformat(date_str)
+        else:
+            dt = datetime.fromtimestamp(int(ts), tz=TASHKENT_TZ)
+            date_str = dt.date().isoformat()
         days = [
             "Dushanba", "Seshanba", "Chorshanba",
             "Payshanba", "Juma", "Shanba", "Yakshanba",
@@ -413,6 +381,71 @@ def _sc(raw, mx):
     return (round(s / m * 100), m, True) if p else (s, m, False)
 
 
+def _extract_hw_from_state_dict(st: dict) -> list[dict]:
+    items = []
+    if not isinstance(st, dict):
+        return items
+
+    candidates = []
+    for key in ("userHomeworks", "homeworks", "homework", "homeworkTasks", "tasks"):
+        val = st.get(key)
+        if isinstance(val, list):
+            candidates.extend(val)
+        elif isinstance(val, dict):
+            for sub_key in ("items", "homeworks", "tasks", "list", "children"):
+                sub = val.get(sub_key)
+                if isinstance(sub, list):
+                    candidates.extend(sub)
+
+    for c in (st.get("userMarks") or {}).get("children") or []:
+        if isinstance(c, dict):
+            for key in ("homeworks", "tasks", "homework"):
+                if isinstance(c.get(key), list):
+                    candidates.extend(c[key])
+
+    for entry in candidates:
+        if not isinstance(entry, dict):
+            continue
+        # Bola obyekti ichida homeworks bo'lsa
+        if isinstance(entry.get("homeworks"), list):
+            for hw in entry["homeworks"]:
+                if isinstance(hw, dict):
+                    candidates.append(hw)
+            continue
+
+        task_txt = (
+            entry.get("text")
+            or entry.get("task")
+            or entry.get("description")
+            or entry.get("workText")
+            or entry.get("homework")
+            or ""
+        )
+        if not isinstance(task_txt, str) or len(task_txt.strip()) < 2:
+            continue
+
+        subj_obj = entry.get("subject")
+        subj = (
+            subj_obj.get("name")
+            if isinstance(subj_obj, dict)
+            else (entry.get("subjectName") or entry.get("subject") or "Fan")
+        )
+        raw_date = (
+            entry.get("targetDate")
+            or entry.get("date")
+            or entry.get("lessonDate")
+            or entry.get("dueDate")
+        )
+        date_str, _ = _d(raw_date)
+        items.append({
+            "subject": str(subj).strip(),
+            "task": task_txt.strip(),
+            "date": date_str or datetime.now(TASHKENT_TZ).strftime("%Y-%m-%d"),
+        })
+
+    return items
+
+
 def parse_state(html):
     st = _ex(html, "__USER__START__PAGE__INITIAL__STATE__")
     ctx = st.get("userContextInfo", {})
@@ -431,12 +464,8 @@ def parse_state(html):
                     "name": subject_name,
                 }
 
-            date_str, day_name = _d(
-                mk.get("lessonDate") or mk.get("date")
-            )
-            mark_type = (
-                mk.get("shortMarkTypeText") or mk.get("markTypeText")
-            )
+            date_str, day_name = _d(mk.get("lessonDate") or mk.get("date"))
+            mark_type = mk.get("shortMarkTypeText") or mk.get("markTypeText")
             is_final = bool(mk.get("isFinal"))
 
             for it in mk.get("marks", []):
@@ -479,6 +508,7 @@ def parse_state(html):
         "grades": gs,
         "subjects": list(subjects_map.values()),
         "subjectsCount": len(subjects_map),
+        "homework": _extract_hw_from_state_dict(st),
     }
 
 
@@ -494,9 +524,7 @@ DAY_NAMES = {
 
 
 def _parse_time(text):
-    tm = re.search(
-        r"(\d{1,2}:\d{2})\s*[-–—]\s*(\d{1,2}:\d{2})", text
-    )
+    tm = re.search(r"(\d{1,2}:\d{2})\s*[-–—]\s*(\d{1,2}:\d{2})", text)
     if tm:
         return tm.group(1), tm.group(2)
     tm = re.search(r"(\d{1,2}:\d{2})", text)
@@ -506,35 +534,23 @@ def _parse_time(text):
 
 
 def _parse_lesson_cell(text):
-    """Bitta dars matnini tahlil qilish."""
     if not text or len(text.strip()) < 2:
         return None
-
     parts = [p.strip() for p in text.split("\n") if p.strip()]
     if not parts:
         return None
 
-    subject = None
-    teacher = None
-    start_time = None
-    end_time = None
-    room = None
-
+    subject, teacher, start_time, end_time, room = None, None, None, None, None
     for p in parts:
-        # Vaqt
         st, et = _parse_time(p)
         if st:
-            start_time = st
-            end_time = et
+            start_time, end_time = st, et
             continue
-        # Xona
         if "xona" in p.lower() or "каб" in p.lower():
             room = p
             continue
-        # Fan
         if subject is None:
             subject = p
-        # O'qituvchi
         elif teacher is None:
             teacher = p
 
@@ -551,12 +567,7 @@ def _parse_lesson_cell(text):
 
 
 def parse_timetable(html):
-    """Jadvalni turli formatlardan o'qish."""
     lessons = []
-
-    # ============================================
-    # VARIANT 1: JSON state
-    # ============================================
     for marker in (
         "__USER__START__PAGE__INITIAL__STATE__",
         "__INITIAL_STATE__",
@@ -592,125 +603,103 @@ def parse_timetable(html):
                                 "room": rm.get("name") if isinstance(rm, dict) else l.get("roomName"),
                             })
                 if lessons:
-                    log.info("Jadval JSON'dan: %s ta dars", len(lessons))
                     return lessons
             except Exception:
                 pass
 
-    # ============================================
-    # VARIANT 2: HTML table
-    # ============================================
     try:
         soup = BeautifulSoup(html, "html.parser")
-    except Exception as e:
-        log.warning("BeautifulSoup xato: %s", e)
+    except Exception:
         return lessons
 
-    tables = soup.find_all("table")
-    log.info("Topilgan table'lar: %s ta", len(tables))
-
-    for t_idx, table in enumerate(tables):
-        # Header — kunlar
+    for table in soup.find_all("table"):
         header_cells = table.find_all("th")
-        day_names = []
-        for th in header_cells:
-            text = th.get_text(strip=True).lower()
-            day = DAY_NAMES.get(text)
-            if day:
-                day_names.append(day)
-
-        # th bo'lmasa, birinchi tr
+        day_names = [DAY_NAMES[th.get_text(strip=True).lower()] for th in header_cells if th.get_text(strip=True).lower() in DAY_NAMES]
         if len(day_names) < 2:
             first_row = table.find("tr")
             if first_row:
-                for cell in first_row.find_all(["td", "th"]):
-                    text = cell.get_text(strip=True).lower()
-                    day = DAY_NAMES.get(text)
-                    if day:
-                        day_names.append(day)
-
+                day_names = [
+                    DAY_NAMES[c.get_text(strip=True).lower()]
+                    for c in first_row.find_all(["td", "th"])
+                    if c.get_text(strip=True).lower() in DAY_NAMES
+                ]
         if len(day_names) < 2:
             continue
 
-        log.info("Table #%s: kunlar = %s", t_idx + 1, day_names)
-
-        # Rows
         for row in table.find_all("tr"):
             cells = row.find_all("td")
             if len(cells) < 2:
                 continue
-
-            # Birinchi katak — dars raqami
-            num_text = cells[0].get_text(strip=True)
-            num_match = re.search(r"\d+", num_text)
+            num_match = re.search(r"\d+", cells[0].get_text(strip=True))
             if not num_match:
                 continue
             num = int(num_match.group())
-
-            # Har bir kun
             for i, cell in enumerate(cells[1:]):
                 if i >= len(day_names):
                     break
-
-                cell_text = cell.get_text("\n", strip=True)
-                parsed = _parse_lesson_cell(cell_text)
-                if not parsed:
-                    continue
-
-                lessons.append({
-                    "dayOfWeek": day_names[i],
-                    "lessonNumber": num,
-                    **parsed,
-                })
-
-    if lessons:
-        log.info("Jadval HTML table'dan: %s ta dars", len(lessons))
-        return lessons
-
-    # ============================================
-    # VARIANT 3: div-based grid
-    # ============================================
-    # Kun sarlavhalarini topish
-    day_elements = []
-    for el in soup.find_all(["div", "h3", "h4", "span", "th", "td"]):
-        text = el.get_text(strip=True).lower()
-        day = DAY_NAMES.get(text)
-        if day:
-            day_elements.append((el, day))
-
-    if day_elements:
-        log.info("Div-based kunlar: %s ta", len(day_elements))
-        # Har bir kun uchun cell'larni topish
-        for el, day in day_elements:
-            # Shu kun ostidagi barcha dars cell'larini qidirish
-            parent = el.find_parent()
-            if not parent:
-                continue
-            container = parent.find_parent() or parent
-
-            # Dars kartochkalarini topish
-            cards = container.find_all(
-                ["div", "article"],
-                class_=re.compile(
-                    r"lesson|card|subject|item|cell", re.I
-                ),
-            )
-            for idx, card in enumerate(cards):
-                text = card.get_text("\n", strip=True)
-                parsed = _parse_lesson_cell(text)
+                parsed = _parse_lesson_cell(cell.get_text("\n", strip=True))
                 if parsed:
-                    lessons.append({
-                        "dayOfWeek": day,
-                        "lessonNumber": idx + 1,
-                        **parsed,
-                    })
+                    lessons.append({"dayOfWeek": day_names[i], "lessonNumber": num, **parsed})
 
-    if lessons:
-        log.info("Jadval div-based'dan: %s ta dars", len(lessons))
-        return lessons
-
-    log.warning("Jadval topilmadi. HTML hajmi: %s belgi", len(html))
     return lessons
+
+
+def parse_homework(html: str) -> list[dict]:
+    """eMaktab uy vazifalari sahifasidan JSON yoki HTML ko'rinishidagi vazifalarni o'qish."""
+    items = []
+    if not html:
+        return items
+
+    for marker in ("__USER__START__PAGE__INITIAL__STATE__", "__INITIAL_STATE__", "__NUXT__"):
+        if marker in html:
+            try:
+                st = _ex(html, marker)
+                found = _extract_hw_from_state_dict(st)
+                if found:
+                    items.extend(found)
+            except Exception:
+                pass
+
+    if items:
+        return items
+
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+        today_iso = datetime.now(TASHKENT_TZ).strftime("%Y-%m-%d")
+
+        # Jadval ko'rinishidagi uy vazifasi
+        for tr in soup.find_all("tr"):
+            tds = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+            if len(tds) >= 2 and len(tds[1]) >= 4:
+                subj = tds[0]
+                task = tds[1]
+                date_str = today_iso
+                for cell in tds:
+                    m_iso = re.search(r"(\d{4}-\d{2}-\d{2})", cell)
+                    m_dot = re.search(r"(\d{2})\.(\d{2})\.(\d{4})", cell)
+                    if m_iso:
+                        date_str = m_iso.group(1)
+                        break
+                    if m_dot:
+                        date_str = f"{m_dot.group(3)}-{m_dot.group(2)}-{m_dot.group(1)}"
+                        break
+                if len(subj) <= 60 and "uy vazifasi" not in subj.lower():
+                    items.append({"subject": subj, "task": task, "date": date_str})
+
+        # Kartochka ko'rinishidagi uy vazifasi
+        if not items:
+            for card in soup.find_all(["div", "article", "li"], class_=re.compile(r"homework|task|assignment", re.I)):
+                lines = [ln.strip() for ln in card.get_text("\n", strip=True).split("\n") if ln.strip()]
+                if len(lines) >= 2:
+                    items.append({
+                        "subject": lines[0][:60],
+                        "task": " ".join(lines[1:4])[:600],
+                        "date": today_iso,
+                    })
+    except Exception as e:
+        log.warning("parse_homework HTML xato: %s", e)
+
+    return items
 
 
 def fetch_data(cookies, driver=None, status_cb=None):
@@ -756,70 +745,68 @@ def fetch_data(cookies, driver=None, status_cb=None):
         d.get(f"{settings.emaktab_home_url.rstrip('/')}/marks")
         time.sleep(3)
 
-        # ============================================
-        # JADVAL — JS yuklanishini kutish
-        # ============================================
         log_step("📅 Jadval yuklanmoqda...", 60)
         d.get("https://schools.emaktab.uz/v2/children/timetable")
-
-        # JS ishga tushishini kutish
         time.sleep(5)
         try:
-            WebDriverWait(d, 20).until(
-                lambda x: len(x.page_source) > 15000
-            )
+            WebDriverWait(d, 20).until(lambda x: len(x.page_source) > 15000)
         except Exception:
             pass
         time.sleep(3)
-
-        # Lazy-load uchun scroll
-        try:
-            d.execute_script(
-                "window.scrollTo(0, document.body.scrollHeight);"
-            )
-            time.sleep(2)
-            d.execute_script("window.scrollTo(0, 0);")
-            time.sleep(2)
-        except Exception:
-            pass
-
         timetable_html = d.page_source
 
-        # DEBUG — HTML saqlash (faqat EMAKTAB_DEBUG_HTML=true bo'lganda;
-        # sahifada o'quvchining shaxsiy ma'lumotlari bor)
+        # Uy vazifalari sahifasini xavfsiz olish
+        homework_html = ""
+        try:
+            log_step("📚 Uy vazifalari yuklanmoqda...", 70)
+            d.get("https://schools.emaktab.uz/v2/children/homework")
+            time.sleep(4)
+            homework_html = d.page_source
+        except Exception as e:
+            log.warning("Homework sahifasini ochib bo'lmadi: %s", e)
+
         if settings.debug_html:
             try:
                 os.makedirs("debug", exist_ok=True)
-                with open(
-                    "debug/timetable.html", "w", encoding="utf-8"
-                ) as f:
+                with open("debug/timetable.html", "w", encoding="utf-8") as f:
                     f.write(timetable_html)
-                log.info(
-                    "Debug HTML saqlandi: debug/timetable.html (%s belgi)",
-                    len(timetable_html),
-                )
-            except Exception as e:
-                log.warning("Debug saqlash xato: %s", e)
+                if homework_html:
+                    with open("debug/homework.html", "w", encoding="utf-8") as f:
+                        f.write(homework_html)
+            except Exception:
+                pass
 
-        log_step("🏠 Asosiy sahifa (JSON)...", 75)
+        log_step("🏠 Asosiy sahifa (JSON)...", 78)
         d.get(settings.emaktab_home_url)
         time.sleep(3)
 
         log_step("📊 Ma'lumotlar tahlil qilinmoqda...", 85)
         result = parse_state(d.page_source)
 
-        # Jadvalni parse qilish
         try:
-            lessons = parse_timetable(timetable_html)
-            result["schedule"] = lessons
-            log.info("Jadval: %s ta dars", len(lessons))
+            result["schedule"] = parse_timetable(timetable_html)
         except Exception as e:
             log.warning("Jadval parse xato: %s", e)
             result["schedule"] = []
 
+        # Uy vazifalarini birlashtirish va dublikatlarni tozalash
+        hw_merged = []
+        hw_seen = set()
+        for hw in (result.get("homework") or []) + parse_homework(homework_html):
+            key = (
+                (hw.get("subject") or "").strip().lower(),
+                (hw.get("task") or "").strip().lower(),
+                hw.get("date") or "",
+            )
+            if key not in hw_seen and key[1]:
+                hw_seen.add(key)
+                hw_merged.append(hw)
+        result["homework"] = hw_merged
+
         log_step(
-            f"✅ {len(result.get('grades', []))} ta baho, "
-            f"{len(result.get('schedule', []))} ta dars",
+            f"✅ {len(result.get('grades', []))} baho, "
+            f"{len(result.get('schedule', []))} dars, "
+            f"{len(hw_merged)} vazifa",
             90,
         )
         return result
@@ -829,15 +816,14 @@ def fetch_data(cookies, driver=None, status_cb=None):
             d.quit()
 
 
-def login_with_captcha_answer(login_name, password, answer, cookies,
-                              hidden_fields=None, input_selector=None):
-    """
-    Admin panelda kiritilgan captcha javobi bilan kirish.
-
-    Navbatga saqlangan cookie va yashirin maydonlar (token) qayta
-    tiklanadi, so'ng login/parol/captcha javobi yuboriladi.
-    Muvaffaqiyatsiz bo'lsa LoginFailed ko'tariladi.
-    """
+def login_with_captcha_answer(
+    login_name,
+    password,
+    answer,
+    cookies,
+    hidden_fields=None,
+    input_selector=None,
+):
     d = create_driver()
     try:
         d.get(settings.emaktab_login_url)
@@ -860,7 +846,8 @@ def login_with_captcha_answer(login_name, password, answer, cookies,
                 "var e=document.querySelector("
                 "'input[type=\"hidden\"][name=\"'+arguments[0]+'\"]');"
                 "if(e){e.value=arguments[1];}",
-                name, value,
+                name,
+                value,
             )
 
         _slow(d.find_element(By.NAME, "login"), login_name)
