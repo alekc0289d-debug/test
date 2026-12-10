@@ -260,7 +260,6 @@ def require_telegram_student(x_telegram_init_data: str = Header(default="")):
 
 
 def require_telegram_viewer(x_telegram_init_data: str = Header(default="")):
-    """Shaxsiy kabinet uchun: o'quvchi, ota-ona yoki admin kirishi mumkin."""
     tg_id, tg_user = _verify_tg_init_data(x_telegram_init_data)
     client = db()
 
@@ -706,7 +705,7 @@ def reveal_student_creds(student_id: str, body: CredRevealRequest, admin=Depends
 # ============================================================
 # O'QUVCHI & OTA-ONA SHAXSIY KABINETI (/api/student/profile)
 # ============================================================
-def _calc_student_rating_row(sid: str, grades: list, quest_data: dict, quiz_pts: float) -> dict:
+def _calc_student_rating_row(grades: list, quest_data: dict, quiz_pts: float) -> dict:
     daily_scores, bsb_pcts, chsb_pcts = [], [], []
     for g in grades:
         s = g.get("score")
@@ -765,13 +764,13 @@ def student_profile(viewer=Depends(require_telegram_viewer)):
     ranking = []
     for sdoc in all_students:
         ssid = sdoc["id"]
-        row = _calc_student_rating_row(ssid, grades_by_student.get(ssid, []), quest_map.get(ssid, {}), quiz_map.get(ssid, 0.0))
+        row = _calc_student_rating_row(grades_by_student.get(ssid, []), quest_map.get(ssid, {}), quiz_map.get(ssid, 0.0))
         ranking.append({"id": ssid, **row})
     ranking.sort(key=lambda x: (-x["totalPoints"], -x["avg"]))
 
     my_rank = next((i + 1 for i, r in enumerate(ranking) if r["id"] == sid), None)
     my_rating = next((r for r in ranking if r["id"] == sid), None) or _calc_student_rating_row(
-        sid, grades_by_student.get(sid, []), quest_map.get(sid, {}), quiz_map.get(sid, 0.0)
+        grades_by_student.get(sid, []), quest_map.get(sid, {}), quiz_map.get(sid, 0.0)
     )
 
     my_grades = sorted(
@@ -808,29 +807,31 @@ def student_profile(viewer=Depends(require_telegram_viewer)):
     q_state = quest_map.get(sid) or {}
     q_comp = q_state.get("completed") or {}
     q_broken = set(q_state.get("broken") or [])
-    active_id = None
-    for q in QUEST_META:
-        if q["id"] in q_broken:
-            active_id = q["id"]
-            break
+    active_id = next((q["id"] for q in QUEST_META if q["id"] in q_broken), None)
     if not active_id:
-        for q in QUEST_META:
-            if q["id"] not in q_comp:
-                active_id = q["id"]
-                break
+        active_id = next((q["id"] for q in QUEST_META if q["id"] not in q_comp), None)
 
     quest_items = []
     for q in QUEST_META:
         qid = q["id"]
-        if qid in q_broken:
-            st_name = "broken"
-        elif qid in q_comp:
-            st_name = "completed"
-        elif qid == active_id:
-            st_name = "active"
-        else:
-            st_name = "locked"
+        st_name = "broken" if qid in q_broken else ("completed" if qid in q_comp else ("active" if qid == active_id else "locked"))
         quest_items.append({**q, "state": st_name})
+
+    sched_docs = [d.to_dict() for d in client.collection("schedule").where("classId", "==", class_id).stream(timeout=20)]
+    seen_sched, schedule_items = set(), []
+    for l in sched_docs:
+        key = (l.get("dayOfWeek"), l.get("lessonNumber"), l.get("subject"), l.get("teacher"), l.get("startTime"))
+        if key not in seen_sched:
+            seen_sched.add(key)
+            schedule_items.append({
+                "dayOfWeek": l.get("dayOfWeek") or "Dushanba",
+                "lessonNumber": int(l.get("lessonNumber") or 0),
+                "subject": l.get("subject") or "—",
+                "teacher": l.get("teacher") or "",
+                "startTime": l.get("startTime") or "",
+                "endTime": l.get("endTime") or "",
+                "room": l.get("room") or "",
+            })
 
     hw_docs = [d.to_dict() for d in client.collection("homework").where("classId", "==", class_id).stream(timeout=20)]
     hw_docs.sort(key=lambda x: x.get("date") or "", reverse=True)
@@ -840,9 +841,8 @@ def student_profile(viewer=Depends(require_telegram_viewer)):
     att_docs.sort(key=lambda x: x.get("date") or "", reverse=True)
     att_summary = {"present": 0, "absent": 0, "late": 0, "excused": 0}
     for a in att_docs:
-        st_val = a.get("status")
-        if st_val in att_summary:
-            att_summary[st_val] += 1
+        if a.get("status") in att_summary:
+            att_summary[a["status"]] += 1
 
     cfg_doc = client.collection("settings").document("general").get(timeout=10)
     cfg = cfg_doc.to_dict() if cfg_doc.exists else {}
@@ -854,18 +854,14 @@ def student_profile(viewer=Depends(require_telegram_viewer)):
     collected = sum(int(p.get("amount") or monthly_fee) for p in pay_docs if p.get("paid"))
 
     return {
-        "student": {
-            "id": sid,
-            "fullName": st.get("fullName", "O'quvchi"),
-            "classId": class_id,
-            "gender": st.get("gender", ""),
-        },
+        "student": {"id": sid, "fullName": st.get("fullName", "O'quvchi"), "classId": class_id, "gender": st.get("gender", "")},
         "viewerRole": viewer_role,
         "rating": my_rating,
         "rank": my_rank,
         "totalStudents": len(all_students),
         "subjectsAvg": subjects_avg,
         "recentGrades": recent_grades,
+        "schedule": schedule_items,
         "quests": {
             "completedCount": len(q_comp),
             "totalCount": len(QUEST_META),
