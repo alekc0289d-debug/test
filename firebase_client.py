@@ -14,11 +14,6 @@ _db = None
 
 
 def _load_credentials():
-    """FIREBASE_CREDENTIALS fayl yo'li YOKI JSON matni bo'lishi mumkin —
-    FIREBASE_CREDENTIALS_JSON ham xuddi shunday. Qaysi o'zgaruvchiga
-    qaysi turi qo'yilganidan qat'i nazar (odam xato qilishi mumkin),
-    matn '{' bilan boshlansa JSON deb, aks holda fayl yo'li deb olinadi.
-    """
     raw = (settings.firebase_credentials_json or settings.firebase_credentials or "").strip()
     if not raw:
         raise RuntimeError(
@@ -30,21 +25,12 @@ def _load_credentials():
             data = json.loads(raw)
         except json.JSONDecodeError as e:
             raise RuntimeError(f"FIREBASE_CREDENTIALS JSON noto'g'ri formatda: {e}") from e
-        # Xavfsiz tashxis — faqat email/loyiha, kalitning o'zi EMAS.
-        # "invalid_grant: Invalid JWT Signature" xatosi chiqsa, shu
-        # qatordagi email haqiqiy Firebase service-account bilan mos
-        # kelayotganini tekshiring.
         log.info(
             "Firebase: %s / %s (key_id %s...)",
-            data.get("client_email"), data.get("project_id"),
+            data.get("client_email"),
+            data.get("project_id"),
             (data.get("private_key_id") or "")[:8],
         )
-        pk = data.get("private_key", "")
-        if "\\n" in pk and "\n" not in pk.replace("\\n", ""):
-            log.warning(
-                "private_key qatorlari buzilgan ko'rinishda (\\n literal "
-                "holda qolgan) — Railway Variables'ga qayta joylashtiring"
-            )
         return credentials.Certificate(data)
     return credentials.Certificate(raw)
 
@@ -59,8 +45,6 @@ def db():
 
 
 class BatchWriter:
-    """Firestore batch limiti 500 ta amal — avtomatik bo'lib yuboradi."""
-
     LIMIT = 400
 
     def __init__(self, client):
@@ -93,7 +77,6 @@ def _login_hash(login):
 
 
 def check_login_exists(login):
-    """Login allaqachon ro'yxatdan o'tganmi?"""
     h = _login_hash(login)
     result = list(
         db().collection("emaktab_creds")
@@ -133,10 +116,7 @@ def read_credentials(sid):
 
 
 def save_sync(sid, result, method):
-    """
-    Baholarni + jadvalni saqlash — takrorlanmaslik bilan.
-    Amallar 400 tadan bo'lib yuboriladi (Firestore limiti 500).
-    """
+    """Baholar, jadval, fanlar va uy vazifalarini takrorlanmasdan saqlash."""
     c = db()
     w = BatchWriter(c)
     now = datetime.now(timezone.utc)
@@ -184,12 +164,11 @@ def save_sync(sid, result, method):
         )
         new_count += 1
 
-    # 4. JADVAL — eskisini o'chirib, yangisini yozish
+    # 4. Jadval
     schedule = result.get("schedule", [])
     if schedule:
         for o in c.collection("schedule").where("studentId", "==", sid).stream():
             w.delete(o.reference)
-
         for lesson in schedule:
             w.set(c.collection("schedule").document(), {
                 "studentId": sid,
@@ -216,7 +195,31 @@ def save_sync(sid, result, method):
             merge=True,
         )
 
-    # 6. Queue
+    # 6. Uy vazifalari (deterministik hash — sinf bo'yicha takrorlanmaydi)
+    homework_items = result.get("homework", [])
+    for hw in homework_items:
+        subj = (hw.get("subject") or "").strip()
+        task = (hw.get("task") or "").strip()
+        date_str = hw.get("date") or datetime.now(timezone(timedelta(hours=5))).strftime("%Y-%m-%d")
+        if not task:
+            continue
+        hw_hash = hashlib.sha1(
+            f"{settings.class_id}|{subj}|{task}|{date_str}".lower().encode()
+        ).hexdigest()[:16]
+        w.set(
+            c.collection("homework").document(f"em_{hw_hash}"),
+            {
+                "classId": settings.class_id,
+                "subject": subj,
+                "task": task,
+                "date": date_str,
+                "source": "emaktab",
+                "syncedAt": firestore.SERVER_TIMESTAMP,
+            },
+            merge=True,
+        )
+
+    # 7. Queue, Credentials, Log
     w.set(
         c.collection("emaktab_queue").document(sid),
         {
@@ -229,8 +232,6 @@ def save_sync(sid, result, method):
         },
         merge=True,
     )
-
-    # 7. Credentials
     w.set(
         c.collection("emaktab_creds").document(sid),
         {
@@ -240,8 +241,6 @@ def save_sync(sid, result, method):
         },
         merge=True,
     )
-
-    # 8. Log
     w.set(
         c.collection("emaktab_sync_log").document(),
         {
@@ -250,6 +249,7 @@ def save_sync(sid, result, method):
             "method": method,
             "gradesCount": new_count,
             "scheduleCount": len(schedule),
+            "homeworkCount": len(homework_items),
             "totalGrades": len(result["grades"]),
             "timestamp": firestore.SERVER_TIMESTAMP,
         },
@@ -297,7 +297,6 @@ def mark_error(sid, status, error):
 
 def next_queue(limit=40, class_id=None):
     now = datetime.now(timezone.utc)
-    # Sinf bo'yicha filtr limitdan KEYIN qo'llanadi, shuning uchun ko'proq olamiz
     fetch = limit * 5 if class_id else limit
     docs = list(
         db().collection("emaktab_queue")
@@ -319,8 +318,15 @@ def next_queue(limit=40, class_id=None):
     return res
 
 
-def save_captcha_to_queue(sid, captcha_image_base64, cookies, hidden_fields,
-                          login, password, captcha_input_selector=None):
+def save_captcha_to_queue(
+    sid,
+    captcha_image_base64,
+    cookies,
+    hidden_fields,
+    login,
+    password,
+    captcha_input_selector=None,
+):
     db().collection("emaktab_captcha_queue").document(sid).set({
         "studentId": sid,
         "captchaImage": captcha_image_base64,
@@ -353,7 +359,6 @@ def get_captcha_queue():
 
 
 def get_answered_captchas(limit=10):
-    """Admin panelda javobi kiritilgan captchalar."""
     return list(
         db().collection("emaktab_captcha_queue")
         .where("status", "==", "answered")
@@ -380,7 +385,9 @@ def increment_captcha_attempts(sid):
     if d.exists:
         n = (d.to_dict().get("attempts") or 0) + 1
     db().collection("emaktab_captcha_queue").document(sid).set(
-        {"attempts": n, "updatedAt": firestore.SERVER_TIMESTAMP}, merge=True)
+        {"attempts": n, "updatedAt": firestore.SERVER_TIMESTAMP},
+        merge=True,
+    )
     return n
 
 
