@@ -4,8 +4,9 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from urllib.parse import parse_qsl
 
 import requests
@@ -33,6 +34,29 @@ from validators import clean_text
 
 log = logging.getLogger("mafia_api")
 router = APIRouter(prefix="/api/mafia", tags=["mafia"])
+
+_BOT_USERNAME_CACHE: str = ""
+
+
+def _get_bot_username() -> str:
+    global _BOT_USERNAME_CACHE
+    if _BOT_USERNAME_CACHE:
+        return _BOT_USERNAME_CACHE
+    env_un = os.getenv("BOT_USERNAME", "").strip().lstrip("@")
+    if env_un:
+        _BOT_USERNAME_CACHE = env_un
+        return _BOT_USERNAME_CACHE
+    if settings.bot_token:
+        try:
+            r = requests.get(
+                f"https://api.telegram.org/bot{settings.bot_token}/getMe",
+                timeout=5,
+            )
+            if r.status_code == 200:
+                _BOT_USERNAME_CACHE = r.json().get("result", {}).get("username", "")
+        except Exception:
+            pass
+    return _BOT_USERNAME_CACHE
 
 
 def require_telegram_any_user(x_telegram_init_data: str = Header(default="")):
@@ -74,7 +98,6 @@ def require_telegram_any_user(x_telegram_init_data: str = Header(default="")):
         p for p in (tg_user.get("first_name"), tg_user.get("last_name")) if p
     ).strip() or tg_user.get("username") or f"O'yinchi_{str(tg_id)[-4:]}"
 
-    # Agar sinf o'quvchisi bo'lsa ismini olamiz, bo'lmasa Telegram ismi bilan kiraveradi
     display_name = tg_name
     try:
         snap = list(db().collection("students").where("tgId", "==", tg_id).limit(1).stream(timeout=8))
@@ -165,14 +188,14 @@ class MafiaSettingsReq(BaseModel):
 
 class MafiaNightActionReq(BaseModel):
     room_id: str
-    kind: str = "action"  # action | check | shoot
+    kind: str = "action"
     target: str = ""
     targets: list[str] = []
 
 
 class MafiaChatReq(BaseModel):
     room_id: str
-    channel: str = "public"  # public | mafia | ghost
+    channel: str = "public"
     text: str
 
 
@@ -183,7 +206,7 @@ class MafiaTargetReq(BaseModel):
 
 class MafiaLynchReq(BaseModel):
     room_id: str
-    choice: str  # yes | no
+    choice: str
 
 
 class MafiaRoomReq(BaseModel):
@@ -271,7 +294,9 @@ def mafia_state(room_id: str, user=Depends(require_telegram_any_user)):
             raise HTTPException(404, "Xona topilmadi")
         rdata = tick_room(rid, rdata)
         _maybe_report_group_end(rid, rdata)
-        return sanitize_state_for_user(rdata, user["id"])
+        state = sanitize_state_for_user(rdata, user["id"])
+        state["botUsername"] = _get_bot_username()
+        return state
 
 
 @router.post("/start")
