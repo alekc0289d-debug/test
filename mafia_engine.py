@@ -1,19 +1,17 @@
 """
 Qishki Mafia: Sirli Shaharcha — O'yin dvigateli.
 
-Xususiyatlari:
-- Ro'yxatdan o'tmagan istalgan Telegram foydalanuvchi o'ynay oladi.
-- Rollar: Don, Mafiya, Komissar (tekshiruv + 1 ta maxsus o'q), Doktor,
-  Chalg'ituvchi, Qasoskor, Qishki Maniak, Tinch aholi.
-- 'Muzli Iz' tonggi dalillar tizimi, Qishki hodisalar, Mafiya maxfiy chati,
-  2 bosqichli Adolatli Sud, Arvohlar (o'lganlar) rejimi va MVP.
+Yaxshilangan imkoniyatlar:
+- Heartbeat (touch_player): Lobbydan chiqib ketgan o'yinchilar 12s da avtomatik o'chiriladi,
+  Host chiqsa navbatdagi o'yinchiga o'tadi.
+- O'yin paytida chiqib ketganlar (AFK) o'yinni osiltirib qo'ymaydi.
+- 'Muzli Iz' dalillari, Qishki hodisalar, Tun bashorati, FC emoji reaksiyalar.
 """
 
 import logging
 import random
 import threading
 import time
-import uuid
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 
@@ -24,6 +22,12 @@ log = logging.getLogger("mafia")
 MAFIA_LOCK = threading.Lock()
 _ROOM_CACHE: dict[str, tuple[dict, float]] = {}
 _CACHE_TTL = 2.0
+
+# { room_id: { player_id: unix_timestamp } }
+_HEARTBEAT: dict[str, dict[str, float]] = {}
+LOBBY_STALE_SEC = 14.0
+GAME_AFK_SEC = 45.0
+GAME_DROP_SEC = 100.0
 
 MAFIA_AVATARS = {"🐺", "🦊", "🦉", "🐻‍❄️", "🦅", "🐈‍⬛", "🦁", "🎭", "🎩", "🧙‍♂️"}
 
@@ -46,7 +50,7 @@ ROLE_INFO = {
     "doktor": {
         "title": "🩺 Doktor",
         "team": "town",
-        "desc": "Har tunda 1 kishini (o'zingizni ketma-ket 2 marta emas) o'limdan saqlab qolasiz.",
+        "desc": "Har tunda 1 kishini (o'zingizni ketma-ket 2 tun emas) o'limdan saqlab qolasiz.",
     },
     "saboteur": {
         "title": "💃 Chalg'ituvchi",
@@ -73,13 +77,18 @@ ROLE_INFO = {
 WINTER_EVENTS = [
     {"id": "normal", "title": "❄️ Sokin qish tuni", "desc": "Maxsus hodisasiz oddiy tun."},
     {"id": "blizzard", "title": "🌨 Qor bo'roni", "desc": "Kunduzgi ovoz berishda kim kimga ovoz bergani yashirin bo'ladi!"},
-    {"id": "full_moon", "title": "🌕 To'lin oy", "desc": "Doktor bu tun 1 ta qo'shimcha odamni ham davolay oladi (2 kishi)!"},
+    {"id": "full_moon", "title": "🌕 To'lin oy", "desc": "Doktor bu tun 2 kishini himoya qila oladi!"},
     {"id": "aurora", "title": "🌌 Shimoliy yog'du", "desc": "Komissar bu tun 2 kishini tekshira oladi!"},
 ]
 
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def touch_player(room_id: str, player_id: str):
+    rid = room_id.strip().upper()
+    _HEARTBEAT.setdefault(rid, {})[player_id] = time.time()
 
 
 def _save_room(room_id: str, rdata: dict):
@@ -150,6 +159,7 @@ def create_room(host_id: str, host_name: str, host_avatar: str, group_chat_id: s
             }
         },
         "nightActions": {},
+        "nightGuesses": {},
         "dayVotes": {},
         "lynchCandidate": None,
         "lynchVotes": {},
@@ -157,14 +167,110 @@ def create_room(host_id: str, host_name: str, host_avatar: str, group_chat_id: s
         "lastMorning": None,
         "clues": [],
         "chat": [],
+        "reactions": [],
         "privateLogs": {},
         "winner": None,
         "groupReported": False,
         "createdAt": now,
         "updatedAt": now,
     }
+    touch_player(code, host_id)
     _save_room(code, rdata)
     return code, rdata
+
+
+def _reassign_host(rdata: dict):
+    players = rdata.get("players") or {}
+    if not players:
+        rdata["hostId"] = ""
+        return
+    cur_host = rdata.get("hostId")
+    if cur_host in players:
+        for pid, p in players.items():
+            p["isHost"] = pid == cur_host
+        return
+    new_host = next(iter(players.keys()))
+    rdata["hostId"] = new_host
+    for pid, p in players.items():
+        p["isHost"] = pid == new_host
+    players[new_host]["ready"] = True
+
+
+def remove_player_from_room(room_id: str, player_id: str) -> dict | None:
+    """O'yinchi xonadan chiqqanda darhol tozalash."""
+    rid = room_id.strip().upper()
+    rdata = get_room(rid)
+    if not rdata:
+        return None
+    players = rdata.get("players") or {}
+    if player_id not in players:
+        return rdata
+
+    _HEARTBEAT.get(rid, {}).pop(player_id, None)
+    st = rdata.get("status")
+
+    if st in ("lobby", "finished"):
+        players.pop(player_id, None)
+        if not players:
+            rdata["status"] = "closed"
+            rdata["hostId"] = ""
+        else:
+            _reassign_host(rdata)
+    else:
+        p = players[player_id]
+        if p.get("alive"):
+            p["alive"] = False
+            _promote_don_if_needed(players)
+            rdata.setdefault("clues", []).append(f"🏃 {p['name']} shaharchadan tark etdi.")
+            winner = _check_winner(players)
+            if winner:
+                rdata["status"] = "finished"
+                rdata["winner"] = winner
+                rdata["phaseEndsAt"] = None
+
+    _save_room(rid, rdata)
+    return rdata
+
+
+def _prune_stale_players(room_id: str, rdata: dict) -> bool:
+    """Chiqib ketgan (heartbeat to'xtagan) o'yinchilarni avtomatik tozalaydi."""
+    now_ts = time.time()
+    hb = _HEARTBEAT.setdefault(room_id, {})
+    players = rdata.get("players") or {}
+    st = rdata.get("status")
+    changed = False
+
+    # Server restart bo'lgan bo'lsa, mavjud o'yinchilar uchun boshlang'ich vaqt qo'yamiz
+    for pid in players:
+        if pid not in hb:
+            hb[pid] = now_ts
+
+    if st == "lobby":
+        stale = [pid for pid in list(players.keys()) if now_ts - hb.get(pid, now_ts) > LOBBY_STALE_SEC]
+        for pid in stale:
+            players.pop(pid, None)
+            hb.pop(pid, None)
+            changed = True
+        if changed:
+            if not players:
+                rdata["status"] = "closed"
+                rdata["hostId"] = ""
+            else:
+                _reassign_host(rdata)
+    elif st not in ("finished", "closed"):
+        for pid, p in list(players.items()):
+            idle = now_ts - hb.get(pid, now_ts)
+            if p.get("alive") and idle > GAME_DROP_SEC:
+                p["alive"] = False
+                _promote_don_if_needed(players)
+                rdata.setdefault("clues", []).append(f"💨 {p['name']} aloqani yo'qotdi va o'yindan chiqdi.")
+                changed = True
+                winner = _check_winner(players)
+                if winner:
+                    rdata["status"] = "finished"
+                    rdata["winner"] = winner
+                    rdata["phaseEndsAt"] = None
+    return changed
 
 
 def _assign_roles(player_ids: list[str]) -> dict[str, str]:
@@ -194,10 +300,7 @@ def _assign_roles(player_ids: list[str]) -> dict[str, str]:
 
 
 def _generate_clue(players: dict) -> str:
-    killers = [
-        p for p in players.values()
-        if p.get("alive") and p.get("role") in ("don", "mafia", "maniak")
-    ]
+    killers = [p for p in players.values() if p.get("alive") and p.get("role") in ("don", "mafia", "maniak")]
     if not killers:
         return ""
     k = random.choice(killers)
@@ -206,19 +309,20 @@ def _generate_clue(players: dict) -> str:
 
     clues_pool = []
     animals = {"🐺", "🦊", "🦉", "🐻‍❄️", "🦅", "🐈‍⬛", "🦁"}
-    if avatar in animals:
-        clues_pool.append("🔎 Muzli Iz: Jinoyatchining personaji yovvoyi jonzotlardan biri!")
-    else:
-        clues_pool.append("🔎 Muzli Iz: Jinoyatchining personaji hayvon emas!")
-
+    clues_pool.append(
+        "🔎 Muzli Iz: Jinoyatchining personaji yovvoyi jonzotlardan biri!"
+        if avatar in animals
+        else "🔎 Muzli Iz: Jinoyatchining personaji hayvon emas!"
+    )
     letters = [c for c in name if c.isalpha()]
     if letters:
         first_ch = letters[0].lower()
         vowels = set("aeiouo'аеёиоуыэюя")
-        if first_ch in vowels:
-            clues_pool.append("🔎 Muzli Iz: Jinoyatchi ismining bosh harfi unli tovushdan boshlanadi.")
-        else:
-            clues_pool.append("🔎 Muzli Iz: Jinoyatchi ismining bosh harfi undosh tovushdan boshlanadi.")
+        clues_pool.append(
+            "🔎 Muzli Iz: Jinoyatchi ismining bosh harfi unli tovushdan boshlanadi."
+            if first_ch in vowels
+            else "🔎 Muzli Iz: Jinoyatchi ismining bosh harfi undosh tovushdan boshlanadi."
+        )
         parity = "juft" if len(letters) % 2 == 0 else "toq"
         clues_pool.append(f"🔎 Muzli Iz: Jinoyatchi ismidagi harflar soni {parity}!")
 
@@ -258,10 +362,10 @@ def _add_private_log(rdata: dict, pid: str, text: str):
 def _resolve_night(rdata: dict):
     players = rdata["players"]
     actions = rdata.get("nightActions") or {}
+    guesses = rdata.get("nightGuesses") or {}
     rnd = int(rdata.get("round") or 1)
     event_id = (rdata.get("event") or {}).get("id", "normal")
 
-    # 1. Sabotajchi (Chalg'ituvchi)
     blocked_ids = set()
     for actor_id, act in actions.items():
         actor = players.get(actor_id)
@@ -269,15 +373,12 @@ def _resolve_night(rdata: dict):
             tgt = act.get("target")
             if tgt and tgt in players and players[tgt].get("alive"):
                 blocked_ids.add(tgt)
-                _add_private_log(rdata, tgt, f"💃 {rnd}-tun: Sizni chalg'itishdi! Bu tun harakatingiz o'tmadi.")
+                _add_private_log(rdata, tgt, f"💃 {rnd}-tun: Sizni chalg'itishdi! Harakatingiz o'tmadi.")
 
-    # 2. Doktor himoyasi
     healed_ids = set()
     for actor_id, act in actions.items():
         actor = players.get(actor_id)
-        if not actor or not actor.get("alive") or actor.get("role") != "doktor":
-            continue
-        if actor_id in blocked_ids:
+        if not actor or not actor.get("alive") or actor.get("role") != "doktor" or actor_id in blocked_ids:
             continue
         targets = act.get("targets") or ([act["target"]] if act.get("target") else [])
         max_heal = 2 if event_id == "full_moon" else 1
@@ -289,13 +390,10 @@ def _resolve_night(rdata: dict):
                 if tgt == actor_id:
                     actor["lastSelfHealRound"] = rnd
 
-    # 3. Komissar tekshiruvi / maxsus o'q
     komissar_kills = set()
     for actor_id, act in actions.items():
         actor = players.get(actor_id)
-        if not actor or not actor.get("alive") or actor.get("role") != "komissar":
-            continue
-        if actor_id in blocked_ids:
+        if not actor or not actor.get("alive") or actor.get("role") != "komissar" or actor_id in blocked_ids:
             continue
         if act.get("kind") == "shoot" and not actor.get("bulletUsed"):
             tgt = act.get("target")
@@ -321,7 +419,6 @@ def _resolve_night(rdata: dict):
                     res_txt = "🔵 Tinch aholi"
                 _add_private_log(rdata, actor_id, f"🕵️ {rnd}-tun tekshiruvi: {tp['name']} — {res_txt}")
 
-    # 4. Mafiya hujumi (Don ustuvor)
     mafia_target = None
     don_id = next((pid for pid, p in players.items() if p.get("alive") and p.get("role") == "don"), None)
     if don_id and don_id not in blocked_ids and don_id in actions:
@@ -336,14 +433,12 @@ def _resolve_night(rdata: dict):
         if maf_votes:
             mafia_target = Counter(maf_votes).most_common(1)[0][0]
 
-    # 5. Maniak hujumi
     maniak_target = None
     for actor_id, act in actions.items():
         actor = players.get(actor_id)
         if actor and actor.get("alive") and actor.get("role") == "maniak" and actor_id not in blocked_ids:
             maniak_target = act.get("target")
 
-    # 6. O'limlarni hisoblash
     potential_kills = set(komissar_kills)
     if mafia_target:
         potential_kills.add(mafia_target)
@@ -358,6 +453,11 @@ def _resolve_night(rdata: dict):
         players[pid]["alive"] = False
         killed.append({"id": pid, "name": players[pid]["name"], "avatar": players[pid]["avatar"], "role": players[pid]["role"]})
 
+    lucky_guessers = []
+    for pid, g_target in guesses.items():
+        if g_target in potential_kills and pid in players:
+            lucky_guessers.append(players[pid]["name"])
+
     _promote_don_if_needed(players)
 
     clue = ""
@@ -371,8 +471,10 @@ def _resolve_night(rdata: dict):
         "killed": killed,
         "savedCount": len(saved),
         "clue": clue,
+        "luckyGuessers": lucky_guessers[:5],
     }
     rdata["nightActions"] = {}
+    rdata["nightGuesses"] = {}
     rdata["dayVotes"] = {}
     rdata["lynchCandidate"] = None
     rdata["lynchVotes"] = {}
@@ -390,15 +492,17 @@ def _resolve_night(rdata: dict):
         rdata["phaseEndsAt"] = _now() + timedelta(seconds=sec)
 
 
-def _all_night_roles_submitted(rdata: dict) -> bool:
+def _is_active_online(room_id: str, pid: str) -> bool:
+    hb = _HEARTBEAT.get(room_id, {})
+    return (time.time() - hb.get(pid, time.time())) <= GAME_AFK_SEC
+
+
+def _all_night_roles_submitted(room_id: str, rdata: dict) -> bool:
     players = rdata["players"]
     actions = rdata.get("nightActions") or {}
-    has_don_act = any(
-        p.get("alive") and p.get("role") == "don" and pid in actions
-        for pid, p in players.items()
-    )
+    has_don_act = any(p.get("alive") and p.get("role") == "don" and pid in actions for pid, p in players.items())
     for pid, p in players.items():
-        if not p.get("alive"):
+        if not p.get("alive") or not _is_active_online(room_id, pid):
             continue
         role = p.get("role")
         if role in ("komissar", "doktor", "saboteur", "maniak") and pid not in actions:
@@ -411,32 +515,33 @@ def _all_night_roles_submitted(rdata: dict) -> bool:
 
 
 def tick_room(room_id: str, rdata: dict) -> dict:
-    """Muddati tugagan fazalarni avtomatik keyingisiga o'tkazadi."""
+    changed = _prune_stale_players(room_id, rdata)
     now = _now()
     st = rdata.get("status")
     ends_at = rdata.get("phaseEndsAt")
     players = rdata.get("players") or {}
     cfg = rdata.get("settings") or {}
 
-    if st in ("lobby", "finished") or not ends_at:
+    if st in ("lobby", "finished", "closed") or not ends_at:
+        if changed:
+            _save_room(room_id, rdata)
         return rdata
 
-    # Tezkor o'tish: barcha tun rollari tayyor bo'lsa yoki barcha tiriklar ovoz bergan bo'lsa
-    early_night = st == "night" and _all_night_roles_submitted(rdata)
-    alive_ids = [pid for pid, p in players.items() if p.get("alive")]
-    early_vote = st == "day_vote" and len(rdata.get("dayVotes") or {}) >= len(alive_ids) and len(alive_ids) > 0
-    early_lynch = (
-        st == "lynch_confirm"
-        and len(rdata.get("lynchVotes") or {}) >= max(len(alive_ids) - 1, 1)
-    )
+    early_night = st == "night" and _all_night_roles_submitted(room_id, rdata)
+    online_alive = [pid for pid, p in players.items() if p.get("alive") and _is_active_online(room_id, pid)]
+    early_vote = st == "day_vote" and len(rdata.get("dayVotes") or {}) >= len(online_alive) and len(online_alive) > 0
+    early_lynch = st == "lynch_confirm" and len(rdata.get("lynchVotes") or {}) >= max(len(online_alive) - 1, 1)
 
     if now < ends_at and not (early_night or early_vote or early_lynch):
+        if changed:
+            _save_room(room_id, rdata)
         return rdata
 
     if st == "role_reveal":
         rdata["status"] = "night"
         rdata["round"] = 1
         rdata["nightActions"] = {}
+        rdata["nightGuesses"] = {}
         rdata["phaseEndsAt"] = now + timedelta(seconds=int(cfg.get("nightSec") or 35))
     elif st == "night":
         _resolve_night(rdata)
@@ -505,6 +610,7 @@ def _start_next_night(rdata: dict, now: datetime):
     rdata["round"] = rnd
     rdata["status"] = "night"
     rdata["nightActions"] = {}
+    rdata["nightGuesses"] = {}
     rdata["lynchCandidate"] = None
     rdata["lynchVotes"] = {}
     if cfg.get("events", True) and rnd >= 2 and random.random() < 0.45:
@@ -519,11 +625,12 @@ def start_game(room_id: str, requester_id: str) -> dict:
         rdata = get_room(room_id)
         if not rdata:
             raise KeyError("Xona topilmadi")
+        _prune_stale_players(room_id, rdata)
         if rdata.get("status") != "lobby":
             raise ValueError("O'yin allaqachon boshlangan")
         players = rdata["players"]
         if len(players) < 4:
-            raise ValueError("O'yin uchun kamida 4 kishi kerak")
+            raise ValueError("O'yin uchun kamida 4 faol o'yinchi kerak")
         all_ready = all(p.get("ready") for p in players.values())
         if requester_id != rdata.get("hostId") and not all_ready:
             raise PermissionError("Faqat xona egasi yoki hamma tayyor bo'lganda boshlanadi")
@@ -535,7 +642,7 @@ def start_game(room_id: str, requester_id: str) -> dict:
 
         rdata["status"] = "role_reveal"
         rdata["round"] = 0
-        rdata["phaseEndsAt"] = _now() + timedelta(seconds=7)
+        rdata["phaseEndsAt"] = _now() + timedelta(seconds=8)
         _save_room(room_id, rdata)
         return rdata
 
@@ -569,7 +676,6 @@ def sanitize_state_for_user(rdata: dict, viewer_id: str) -> dict:
             "mvpVotes": int(p.get("mvpVotes") or 0),
         })
 
-    # Chat filtrlash: mafia va ghost chatlari maxfiy!
     visible_chat = []
     for msg in (rdata.get("chat") or [])[-40:]:
         ch = msg.get("channel", "public")
@@ -594,6 +700,7 @@ def sanitize_state_for_user(rdata: dict, viewer_id: str) -> dict:
             **(me or {}),
             "roleInfo": ROLE_INFO.get(my_role) if my_role else None,
             "nightSubmitted": viewer_id in (rdata.get("nightActions") or {}),
+            "nightGuess": (rdata.get("nightGuesses") or {}).get(viewer_id),
             "votedTarget": (rdata.get("dayVotes") or {}).get(viewer_id),
             "lynchChoice": (rdata.get("lynchVotes") or {}).get(viewer_id),
         } if me else None,
@@ -601,10 +708,11 @@ def sanitize_state_for_user(rdata: dict, viewer_id: str) -> dict:
         "lastMorning": rdata.get("lastMorning"),
         "clues": (rdata.get("clues") or [])[-6:],
         "chat": visible_chat,
+        "reactions": (rdata.get("reactions") or [])[-14:],
         "privateLogs": (rdata.get("privateLogs") or {}).get(viewer_id, []),
         "dayVotes": {} if hide_votes else (rdata.get("dayVotes") or {}),
         "lynchCandidate": rdata.get("lynchCandidate"),
         "lynchVotes": rdata.get("lynchVotes") or {},
         "avengerPending": rdata.get("avengerPending"),
         "winner": rdata.get("winner"),
-    }
+  }
