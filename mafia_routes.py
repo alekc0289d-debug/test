@@ -21,12 +21,15 @@ from mafia_engine import (
     MAFIA_LOCK,
     ROLE_INFO,
     _check_winner,
+    _make_player,
     _promote_don_if_needed,
     _save_room,
     _start_next_night,
+    add_bots_to_room,
     create_room,
     find_group_room,
     get_room,
+    remove_bots_from_room,
     remove_player_from_room,
     sanitize_state_for_user,
     start_game,
@@ -65,26 +68,20 @@ def require_telegram_any_user(x_telegram_init_data: str = Header(default="")):
         raise HTTPException(503, "BOT_TOKEN serverda sozlanmagan")
     if not x_telegram_init_data:
         raise HTTPException(401, "Telegram orqali oching (initData kerak)")
-
     try:
         pairs = dict(parse_qsl(x_telegram_init_data, strict_parsing=True))
     except Exception:
         raise HTTPException(401, "initData formati noto'g'ri")
-
     received_hash = pairs.pop("hash", "")
     if not received_hash:
         raise HTTPException(401, "initData hash yo'q")
-
     if time.time() - int(pairs.get("auth_date") or 0) > 86400:
         raise HTTPException(401, "Sessiya eskirgan, botdan qayta oching")
-
     data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
     secret_key = hmac.new(b"WebAppData", settings.bot_token.encode(), hashlib.sha256).digest()
     computed_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
-
     if not hmac.compare_digest(computed_hash, received_hash):
         raise HTTPException(401, "Telegram imzosi noto'g'ri")
-
     try:
         tg_user = json.loads(pairs.get("user") or "{}")
         tg_id = int(tg_user["id"])
@@ -102,7 +99,6 @@ def require_telegram_any_user(x_telegram_init_data: str = Header(default="")):
             display_name = (snap[0].to_dict() or {}).get("fullName") or tg_name
     except Exception:
         pass
-
     return {"id": str(tg_id), "tgId": tg_id, "name": clean_text(display_name)[:28]}
 
 
@@ -138,7 +134,6 @@ def _maybe_report_group_end(room_id: str, rdata: dict):
     }
     players = list((rdata.get("players") or {}).values())
     players.sort(key=lambda p: (-int(p.get("mvpVotes") or 0), not bool(p.get("alive"))))
-
     lines = [
         f"🎭 <b>Qishki Mafia ({room_id}) yakunlandi!</b>",
         f"🏆 <b>{winner_map.get(rdata.get('winner'), 'O‘yin tugadi')}</b>\n",
@@ -229,12 +224,7 @@ def mafia_create(body: MafiaCreateReq, user=Depends(require_telegram_any_user)):
                 touch_player(existing_id, user["id"])
                 players = existing_data["players"]
                 if user["id"] not in players and existing_data.get("status") == "lobby":
-                    players[user["id"]] = {
-                        "id": user["id"], "name": nick[:24], "avatar": avatar, "role": "",
-                        "alive": True, "ready": False, "isHost": False,
-                        "donShieldUsed": False, "bulletUsed": False, "lastSelfHealRound": -10,
-                        "suspectTarget": None, "mvpVote": None, "mvpVotes": 0,
-                    }
+                    players[user["id"]] = _make_player(user["id"], nick, avatar, is_host=len(players) == 0)
                     _save_room(existing_id, existing_data)
                 return {"roomId": existing_id}
 
@@ -282,15 +272,9 @@ def mafia_join(body: MafiaJoinReq, user=Depends(require_telegram_any_user)):
                 raise HTTPException(400, "O'yin allaqachon boshlangan, keyingisini kuting")
             if len(players) >= 16:
                 raise HTTPException(400, "Xona to'lgan (maks. 16 o'yinchi)")
-            players[uid] = {
-                "id": uid, "name": nick[:24],
-                "avatar": body.avatar if body.avatar in MAFIA_AVATARS else "🐺",
-                "role": "", "alive": True,
-                "ready": bool(body.ready) if body.ready is not None else False,
-                "isHost": len(players) == 0,
-                "donShieldUsed": False, "bulletUsed": False,
-                "lastSelfHealRound": -10, "suspectTarget": None, "mvpVote": None, "mvpVotes": 0,
-            }
+            players[uid] = _make_player(uid, nick, body.avatar or "🐺", is_host=len(players) == 0)
+            if body.ready is not None:
+                players[uid]["ready"] = bool(body.ready)
             if len(players) == 1:
                 rdata["hostId"] = uid
 
@@ -303,6 +287,34 @@ def mafia_leave(body: MafiaRoomReq, user=Depends(require_telegram_any_user)):
     with MAFIA_LOCK:
         remove_player_from_room(body.room_id, user["id"])
     return {"status": "left"}
+
+
+@router.post("/bots/fill")
+def mafia_bots_fill(body: MafiaRoomReq, user=Depends(require_telegram_any_user)):
+    with MAFIA_LOCK:
+        try:
+            rdata = add_bots_to_room(body.room_id, user["id"], target_count=6)
+            return {"count": len(rdata["players"])}
+        except KeyError as e:
+            raise HTTPException(404, str(e))
+        except PermissionError as e:
+            raise HTTPException(403, str(e))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+
+
+@router.post("/bots/clear")
+def mafia_bots_clear(body: MafiaRoomReq, user=Depends(require_telegram_any_user)):
+    with MAFIA_LOCK:
+        try:
+            rdata = remove_bots_from_room(body.room_id, user["id"])
+            return {"count": len(rdata["players"])}
+        except KeyError as e:
+            raise HTTPException(404, str(e))
+        except PermissionError as e:
+            raise HTTPException(403, str(e))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
 
 
 @router.get("/state")
@@ -371,7 +383,7 @@ def mafia_night_action(body: MafiaNightActionReq, user=Depends(require_telegram_
         me = rdata["players"].get(uid)
         if not me or not me.get("alive"):
             raise HTTPException(403, "Siz harakat qila olmaysiz")
-        if me.get("role") not in ("don", "mafia", "komissar", "doktor", "saboteur", "maniak"):
+        if me.get("role") not in ("don", "mafia", "komissar", "doktor", "saboteur", "lookout", "maniak"):
             raise HTTPException(400, "Sizning tungi rolingiz yo'q")
 
         rdata.setdefault("nightActions", {})[uid] = {
@@ -624,11 +636,12 @@ def mafia_restart(body: MafiaRoomReq, user=Depends(require_telegram_any_user)):
             p["suspectTarget"] = None
             p["mvpVote"] = None
             p["mvpVotes"] = 0
-            p["ready"] = bool(p.get("isHost"))
+            p["ready"] = bool(p.get("isHost") or p.get("isBot"))
         rdata.update({
             "status": "lobby",
             "round": 0,
             "phaseEndsAt": None,
+            "storyText": "🔄 Yangi raund! Tayyorgarlik ko'ring.",
             "nightActions": {},
             "nightGuesses": {},
             "dayVotes": {},
@@ -640,6 +653,7 @@ def mafia_restart(body: MafiaRoomReq, user=Depends(require_telegram_any_user)):
             "chat": [],
             "reactions": [],
             "privateLogs": {},
+            "botKnownMafia": {},
             "winner": None,
             "groupReported": False,
         })
