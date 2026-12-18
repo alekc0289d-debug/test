@@ -1,4 +1,4 @@
-"""eMaktab tekshirish + Himoyalangan Test, Viktorina Arena, Shaxsiy Kabinet & Mafia API."""
+"""eMaktab tekshirish + Test, Viktorina Arena, Shaxsiy Kabinet, Mafia & Ta'til API."""
 
 import gc
 import hashlib
@@ -42,6 +42,7 @@ from firebase_client import (
 from mafia_routes import router as mafia_router
 from quiet_hours import is_quiet_hours
 from quiz_bank import ALL_VIKTORINA_QUESTIONS, QUIZ_TOPICS, TOPICS_BY_ID
+from tatil_routes import router as tatil_router
 from validators import clean_text, detect_gender, normalize_uz_phone
 
 logging.basicConfig(level=logging.INFO)
@@ -94,6 +95,7 @@ app.add_middleware(
     allow_headers=["Content-Type", "X-Admin-Token", "Authorization", "X-Telegram-Init-Data"],
 )
 app.include_router(mafia_router)
+app.include_router(tatil_router)
 
 tasks = {}
 _task_ts = {}
